@@ -2,6 +2,9 @@
   "name": "medicine-tracking-system",
   "version": "1.0.0",
   "private": true,
+  "engines": {
+    "node": ">=16.20.1"
+  },
   "description": "Medicine inventory tracking dashboard backed by MongoDB",
   "main": "medicine_tracking_system.js",
   "scripts": {
