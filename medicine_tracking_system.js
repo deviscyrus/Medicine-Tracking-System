@@ -33,7 +33,20 @@ loadLocalConfig();
 const MONGO_URI = process.env.MONGO_URI || process.env.MONGODB_URI || "mongodb://127.0.0.1:27017";
 const DB_NAME = process.env.MONGO_DATABASE || process.env.MONGO_DB_NAME || "medicine_tracking_system_db";
 const PORT = Number.parseInt(process.env.PORT || "3000", 10);
-const HOST = "127.0.0.1";
+function getListenHost(env = process.env) {
+  if (env.RENDER === "true" || env.RENDER_EXTERNAL_URL) return "0.0.0.0";
+  return env.HOST || "127.0.0.1";
+}
+function getPublicBaseUrl(env = process.env, port = PORT) {
+  return env.APP_BASE_URL || env.RENDER_EXTERNAL_URL || `http://127.0.0.1:${port}`;
+}
+const HOST = getListenHost();
+const PUBLIC_BASE_URL = getPublicBaseUrl();
+const IMAGE_ASSETS = new Map([
+  ["/assets/health-worker.jpg", "health-worker.jpg"],
+  ["/assets/medicines.jpg", "medicines.jpg"],
+  ["/assets/clinical-care.jpg", "clinical-care.jpg"],
+]);
 const BODY_LIMIT = 1024 * 1024;
 const LEVELS = ["HC II", "HC III", "HC IV", "Hospital"];
 const CATEGORIES = ["Antimalarial", "Antibiotic", "Painkiller", "Rehydration"];
@@ -322,7 +335,7 @@ function cookieValue(request, name) {
 }
 
 function setSessionCookie(response, token, maxAge = SESSION_TTL_MS / 1000) {
-  const secure = (process.env.APP_BASE_URL || `http://${HOST}:${PORT}`).startsWith("https://");
+  const secure = PUBLIC_BASE_URL.startsWith("https://");
   response.setHeader(
     "Set-Cookie",
     `mt_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure ? "; Secure" : ""}`,
@@ -369,7 +382,7 @@ function mailtoUrl(to, subject, body) {
 }
 
 function accountEmailDraft(to, subject, title, message, token, action) {
-  const baseUrl = process.env.APP_BASE_URL || `http://${HOST}:${PORT}`;
+  const baseUrl = PUBLIC_BASE_URL;
   let parsedBase;
   try {
     parsedBase = new URL(baseUrl);
@@ -1548,7 +1561,7 @@ async function collectionNameForMedicineIds(ids) {
 /** Serve the app shell or dispatch a same-origin JSON API request. */
 async function handleRequest(request, response) {
   try {
-    const url = new URL(request.url, `http://${HOST}:${PORT}`);
+    const url = new URL(request.url, `http://127.0.0.1:${PORT}`);
     if (url.pathname === "/" && request.method === "GET") {
       return sendApp(response);
     }
@@ -1598,7 +1611,8 @@ async function start() {
     process.exitCode = 1;
   });
   server.listen(PORT, HOST, () => {
-    console.log(`Medicine Tracking System running at http://${HOST}:${PORT}`);
+    console.log(`Medicine Tracking System listening on ${HOST}:${PORT}`);
+    console.log(`Application URL: ${PUBLIC_BASE_URL}`);
     console.log(`MongoDB database: ${DB_NAME}`);
     console.log(
       transactionsSupported
@@ -2643,6 +2657,8 @@ module.exports = {
   buildPatient,
   buildSupplier,
   decorateStock,
+  getListenHost,
+  getPublicBaseUrl,
   sampleData,
   setupDatabase,
   start,

@@ -5,6 +5,24 @@ const test = require("node:test");
 const app = require("../medicine_tracking_system.js");
 const auth = require("../auth.js");
 
+test("Render binds publicly and uses its external URL for application links", () => {
+  assert.equal(app.getListenHost({}), "127.0.0.1");
+  assert.equal(app.getListenHost({ RENDER: "true" }), "0.0.0.0");
+  assert.equal(app.getListenHost({ RENDER_EXTERNAL_URL: "https://medtrack.onrender.com" }), "0.0.0.0");
+  assert.equal(app.getPublicBaseUrl({}, 4000), "http://127.0.0.1:4000");
+  assert.equal(
+    app.getPublicBaseUrl({ RENDER_EXTERNAL_URL: "https://medtrack.onrender.com" }),
+    "https://medtrack.onrender.com",
+  );
+  assert.equal(
+    app.getPublicBaseUrl({
+      APP_BASE_URL: "https://clinic.example.com",
+      RENDER_EXTERNAL_URL: "https://medtrack.onrender.com",
+    }),
+    "https://clinic.example.com",
+  );
+});
+
 test("valid medicine entries preserve category, unit, and minimum quantity", () => {
   assert.deepEqual(app.buildMedicine({
     name: "  Amoxicillin ",

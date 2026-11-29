@@ -18,9 +18,11 @@ served healthcare photos and does not rely on an external image host.
    manager can invite staff and assign a role and health centre.
 
 The application reads `med_connect.env` if present. Environment variables take
-precedence over that file: `MONGO_URI`, `MONGO_DATABASE`, and `PORT`. The
-database defaults to `medicine_tracking_system_db` and the server binds to
-localhost only. The included configuration uses `medicine_tracking_system_db`
+precedence over that file: `MONGO_URI`, `MONGO_DATABASE`, `PORT`, and `HOST`.
+The database defaults to `medicine_tracking_system_db`. Locally, the server
+binds to `127.0.0.1`; on Render, it binds to `0.0.0.0` and uses Render's
+assigned `PORT`. Render provides `RENDER_EXTERNAL_URL` for invitation and
+recovery links; set `APP_BASE_URL` to override it when using a custom domain.
 
 ### Staff accounts and email
 
@@ -50,10 +52,11 @@ the doctor form, and expired stock cannot be issued. Staff cannot receive,
 adjust, or transfer stock.
 
 Passwords are stored as scrypt hashes. Session cookies are HttpOnly and
-SameSite=Strict. This app binds to localhost and is intended for local use;
-before exposing it to a network, deploy it behind HTTPS and configure a
-public `APP_BASE_URL`. Patient records contain sensitive health information;
-restrict database access and backups accordingly.
+SameSite=Strict, with the Secure flag enabled for HTTPS URLs. On Render, set
+`MONGO_URI` to a reachable hosted MongoDB database; the default localhost
+database is only for local development, and startup exits before opening a
+port if MongoDB is unreachable. Patient records contain sensitive health
+information; restrict database access and backups accordingly.
 
 MongoDB multi-document transactions require a replica set. CRUD and individual
 document writes can still be used with a standalone MongoDB server, but
