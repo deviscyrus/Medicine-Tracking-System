@@ -33,6 +33,8 @@ loadLocalConfig();
 const MONGO_URI = process.env.MONGO_URI || process.env.MONGODB_URI || "mongodb://127.0.0.1:27017";
 const DB_NAME = process.env.MONGO_DATABASE || process.env.MONGO_DB_NAME || "medicine_tracking_system_db";
 const PORT = Number.parseInt(process.env.PORT || "3000", 10);
+const LEGACY_SYSTEM_ADMIN_EMAIL = "cyruspius256@gmail.com";
+const SYSTEM_ADMIN_EMAIL = "deviscyrus@gmail.com";
 function getListenHost(env = process.env) {
   if (env.RENDER === "true" || env.RENDER_EXTERNAL_URL) return "0.0.0.0";
   return env.HOST || "127.0.0.1";
@@ -103,14 +105,46 @@ const COLLECTION_SCHEMAS = {
       recorded: { bsonType: "date" },
     },
   },
+  expired_stock: {
+    bsonType: "object",
+    required: ["centreId", "medicineId", "quantity", "expiry", "recorded", "quarantinedAt"],
+    properties: {
+      centreId: { bsonType: ["int", "long"] },
+      medicineId: { bsonType: ["int", "long"] },
+      quantity: { bsonType: ["int", "long"], minimum: 0 },
+      expiry: { bsonType: "date" },
+      recorded: { bsonType: "date" },
+      quarantinedAt: { bsonType: "date" },
+    },
+  },
   stock_movements: {
     bsonType: "object",
     required: ["type", "medicineId", "quantity", "at"],
     properties: {
-      type: { enum: ["DISPENSE", "RECEIVE", "TRANSFER", "ADJUST"] },
+      type: { enum: ["DISPENSE", "RECEIVE", "TRANSFER", "ADJUST", "EXPIRE"] },
       medicineId: { bsonType: ["int", "long"] },
       quantity: { bsonType: ["int", "long"], minimum: 0 },
       at: { bsonType: "date" },
+    },
+  },
+  requests: {
+    bsonType: "object",
+    required: ["requestType", "medicineId", "quantity", "status", "createdAt", "updatedAt", "history"],
+    properties: {
+      requestType: { enum: ["supplier", "transfer"] },
+      supplierId: { bsonType: ["int", "long"] },
+      centreId: { bsonType: ["int", "long"] },
+      sourceCentreId: { bsonType: ["int", "long"] },
+      destinationCentreId: { bsonType: ["int", "long"] },
+      medicineId: { bsonType: ["int", "long"] },
+      quantity: { bsonType: ["int", "long"], minimum: 1 },
+      status: { enum: ["pending", "approved", "rejected", "in_progress", "completed", "cancelled"] },
+      recipientEmail: { bsonType: "string" },
+      createdById: { bsonType: "string" },
+      createdByName: { bsonType: "string" },
+      createdAt: { bsonType: "date" },
+      updatedAt: { bsonType: "date" },
+      history: { bsonType: "array" },
     },
   },
   patients: {
@@ -149,10 +183,40 @@ const COLLECTION_SCHEMAS = {
       name: { bsonType: "string" },
       email: { bsonType: "string" },
       passwordHash: { bsonType: "string" },
-      role: { enum: ["manager", "receptionist", "doctor"] },
+      role: { enum: ["system_admin", "manager", "receptionist", "doctor"] },
       healthCentreId: { bsonType: ["int", "long"] },
       active: { bsonType: "bool" },
       createdAt: { bsonType: "date" },
+    },
+  },
+  record_archive: {
+    bsonType: "object",
+    required: ["resource", "recordId", "record", "deletedAt", "deletedById", "deletedByName"],
+    properties: {
+      resource: { bsonType: "string" },
+      recordId: { bsonType: ["string", "int", "long", "objectId"] },
+      record: { bsonType: "object" },
+      deletedAt: { bsonType: "date" },
+      deletedById: { bsonType: "string" },
+      deletedByName: { bsonType: "string" },
+      healthCentreId: { bsonType: ["int", "long"] },
+      restoredAt: { bsonType: "date" },
+      restoredById: { bsonType: "string" },
+      restoredByName: { bsonType: "string" },
+    },
+  },
+  audit_logs: {
+    bsonType: "object",
+    required: ["actorId", "actorName", "action", "resource", "at"],
+    properties: {
+      actorId: { bsonType: "string" },
+      actorName: { bsonType: "string" },
+      action: { bsonType: "string" },
+      resource: { bsonType: "string" },
+      recordId: { bsonType: ["string", "int", "long", "objectId"] },
+      healthCentreId: { bsonType: ["int", "long"] },
+      at: { bsonType: "date" },
+      details: { bsonType: "object" },
     },
   },
 };
@@ -220,6 +284,11 @@ function coordinate(value, label, minimum, maximum) {
   return parsed;
 }
 
+function utcDayStart(value) {
+  const date = new Date(value);
+  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+}
+
 /** Ensure a choice value is included in its supported option list. */
 function choice(value, options, label) {
   if (!options.includes(value)) {
@@ -257,6 +326,12 @@ async function setupDatabase() {
       await db.createCollection(name, { validator: { $jsonSchema: schema } });
     }
   }
+  await db.command({
+    collMod: "users",
+    validator: { $jsonSchema: COLLECTION_SCHEMAS.users },
+    validationLevel: "moderate",
+    validationAction: "error",
+  });
   await Promise.all([
     db.collection("healthcentres").createIndex({ name: 1 }, { unique: true }),
     db.collection("healthcentres").createIndex({ location: "2dsphere" }),
@@ -267,10 +342,22 @@ async function setupDatabase() {
       { unique: true },
     ),
     db.collection("stockrecords").createIndex({ expiry: 1 }),
+    db.collection("expired_stock").createIndex({ centreId: 1, medicineId: 1 }),
     db.collection("stock_movements").createIndex({ at: -1 }),
+    db.collection("requests").createIndex({ updatedAt: -1 }),
+    db.collection("requests").createIndex({ status: 1, updatedAt: -1 }),
+    db.collection("requests").createIndex({ createdById: 1, updatedAt: -1 }),
+    db.collection("requests").createIndex({ sourceCentreId: 1, updatedAt: -1 }),
+    db.collection("requests").createIndex({ destinationCentreId: 1, updatedAt: -1 }),
+    db.collection("requests").createIndex({ centreId: 1, updatedAt: -1 }),
     db.collection("patients").createIndex({ healthCentreId: 1, name: 1 }),
     db.collection("patient_visits").createIndex({ patientId: 1, at: -1 }),
     db.collection("users").createIndex({ email: 1 }, { unique: true }),
+    db.collection("users").createIndex({ role: 1, healthCentreId: 1, active: 1 }),
+    db.collection("record_archive").createIndex({ deletedAt: -1 }),
+    db.collection("record_archive").createIndex({ resource: 1, deletedAt: -1 }),
+    db.collection("audit_logs").createIndex({ at: -1 }),
+    db.collection("audit_logs").createIndex({ actorId: 1, at: -1 }),
     db.collection("sessions").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection("auth_tokens").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection("auth_setup").updateOne(
@@ -279,6 +366,90 @@ async function setupDatabase() {
       { upsert: true },
     ),
   ]);
+  await migrateInitialSystemAdministrator();
+}
+
+async function migrateInitialSystemAdministrator(database = db) {
+  const setup = database.collection("auth_setup");
+  const migrationState = await setup.findOne({
+    _id: "primary-system-admin-migration",
+  });
+
+  const users = database.collection("users");
+  const previous = await users.findOne({ email: LEGACY_SYSTEM_ADMIN_EMAIL });
+  const requested = await users.findOne({ email: SYSTEM_ADMIN_EMAIL });
+  const account = requested || previous;
+  if (!account) return;
+  const legacyAccountNeedsDisabling = previous
+    && String(previous._id) !== String(account._id)
+    && previous.active !== false;
+  if (
+    migrationState?.managerPromotionCompleted
+    && account === requested
+    && account.role === "system_admin"
+    && !legacyAccountNeedsDisabling
+  ) return;
+  if (!["manager", "system_admin", "receptionist", "doctor"].includes(account.role)) {
+    throw new BusinessError(
+      "The configured administrator account must have a supported staff role before promotion.",
+      503,
+    );
+  }
+
+  await users.updateOne(
+    { _id: account._id },
+    { $set: { email: SYSTEM_ADMIN_EMAIL, role: "manager" } },
+  );
+  await users.updateOne(
+    { _id: account._id },
+    {
+      $set: { role: "system_admin", systemAdminSince: now() },
+      $unset: { healthCentreId: "" },
+    },
+  );
+  const auditLogs = database.collection("audit_logs");
+  await auditLogs.insertOne({
+    actorId: String(account._id),
+    actorName: account.name,
+    action: "system_admin_promoted",
+    resource: "users",
+    recordId: String(account._id),
+    at: now(),
+    details: {
+      previousEmail: account.email,
+      newEmail: SYSTEM_ADMIN_EMAIL,
+      passwordPreserved: true,
+    },
+  });
+  if (legacyAccountNeedsDisabling) {
+    await users.updateOne(
+      { _id: previous._id },
+      { $set: { active: false } },
+    );
+    await database.collection("sessions").deleteMany({ userId: previous._id });
+    await database.collection("auth_tokens").deleteMany({ userId: previous._id });
+    await auditLogs.insertOne({
+      actorId: String(account._id),
+      actorName: account.name,
+      action: "legacy_system_admin_disabled",
+      resource: "users",
+      recordId: String(previous._id),
+      at: now(),
+      details: { reason: "Replaced by the configured system administrator account." },
+    });
+  }
+  await setup.updateOne(
+    { _id: "primary-system-admin-migration" },
+    {
+      $set: {
+        complete: true,
+        managerPromotionCompleted: true,
+        userId: account._id,
+        completedAt: now(),
+      },
+    },
+    { upsert: true },
+  );
 }
 
 /** Execute multiple writes atomically when the server supports transactions. */
@@ -370,8 +541,32 @@ function requireRole(user, roles) {
   }
 }
 
+function isSystemAdmin(user) {
+  return Boolean(user && user.role === "system_admin");
+}
+
+function isCentreManager(user) {
+  return Boolean(user && user.role === "manager");
+}
+
+function hasManagerAccess(user) {
+  return isSystemAdmin(user) || isCentreManager(user);
+}
+
+function requireManagerAccess(user) {
+  if (!hasManagerAccess(user)) {
+    throw new BusinessError("A manager or system administrator account is required.", 403);
+  }
+}
+
+function requireSystemAdmin(user) {
+  if (!isSystemAdmin(user)) {
+    throw new BusinessError("Only the system administrator can perform this action.", 403);
+  }
+}
+
 function requireCentreAccess(user, centreId) {
-  if (user.role !== "manager" && user.healthCentreId !== centreId) {
+  if (!isSystemAdmin(user) && user.healthCentreId !== centreId) {
     throw new BusinessError("This record belongs to a different health centre.", 403);
   }
 }
@@ -381,7 +576,7 @@ function mailtoUrl(to, subject, body) {
   return `mailto:${recipient}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
 }
 
-function accountEmailDraft(to, subject, title, message, token, action) {
+function accountActionUrl(action, token) {
   const baseUrl = PUBLIC_BASE_URL;
   let parsedBase;
   try {
@@ -392,14 +587,121 @@ function accountEmailDraft(to, subject, title, message, token, action) {
   if (!["http:", "https:"].includes(parsedBase.protocol) || parsedBase.username || parsedBase.password) {
     throw new BusinessError("APP_BASE_URL must use HTTP or HTTPS and must not contain credentials.", 503);
   }
-  const link = `${parsedBase.origin}/#${action}=${encodeURIComponent(token)}`;
+  return `${parsedBase.origin}/#${action}=${encodeURIComponent(token)}`;
+}
+
+function accountEmailDraft(to, subject, title, message, token, action) {
+  const link = accountActionUrl(action, token);
   const body = `${title}\n\n${message}\n\n${link}\n\nThis link expires soon. If you did not request this, ignore this email.`;
   return mailtoUrl(to, subject, body);
 }
 
+function getSmtpConfiguration(env = process.env) {
+  const host = (env.SMTP_HOST || "").trim();
+  const port = env.SMTP_PORT === undefined ? 587 : Number(env.SMTP_PORT);
+  const secureValue = (env.SMTP_SECURE || "").trim().toLowerCase();
+  const username = (env.SMTP_USER || "").trim();
+  const password = env.SMTP_PASSWORD || "";
+  const from = (env.MAIL_FROM || username).trim();
+  if (!host) {
+    throw new BusinessError("Configure SMTP_HOST to enable system-administrator password reset emails.", 503);
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new BusinessError("SMTP_PORT must be a valid port number.", 503);
+  }
+  if (secureValue && !["true", "false"].includes(secureValue)) {
+    throw new BusinessError("SMTP_SECURE must be true or false.", 503);
+  }
+  if (!from) {
+    throw new BusinessError("Configure MAIL_FROM or SMTP_USER to send password reset emails.", 503);
+  }
+  if (Boolean(username) !== Boolean(password)) {
+    throw new BusinessError("Configure both SMTP_USER and SMTP_PASSWORD, or neither.", 503);
+  }
+  return {
+    host,
+    port,
+    secure: secureValue ? secureValue === "true" : port === 465,
+    from,
+    username,
+    password,
+  };
+}
+
+async function createSmtpMailer(env = process.env) {
+  const config = getSmtpConfiguration(env);
+  const { SMTPClient } = await import("emailjs");
+  const options = {
+    host: config.host,
+    port: config.port,
+    ssl: config.secure,
+    tls: !config.secure,
+  };
+  if (config.username) {
+    options.user = config.username;
+    options.password = config.password;
+  }
+  return {
+    from: config.from,
+    transport: new SMTPClient(options),
+  };
+}
+
+async function sendSystemAdminPasswordReset(user, database = db, smtpFactory = createSmtpMailer) {
+  const mailer = await smtpFactory();
+  const reset = await issueSystemAdminPasswordReset(user, database);
+  if (!reset) return false;
+  try {
+    await mailer.transport.sendAsync({
+      from: mailer.from,
+      to: user.email,
+      subject: "Reset your MedTrack password",
+      text: `A password reset was requested for your MedTrack administrator account. Use this one-time link to choose a new password:\n\n${reset.resetUrl}\n\nIf you did not request this, ignore this email.`,
+    });
+  } catch (error) {
+    await reset.tokens.deleteOne({ _id: reset.hash, purpose: "password-reset" });
+    throw error;
+  }
+  return true;
+}
+
+async function issueSystemAdminPasswordReset(user, database = db) {
+  const tokens = database.collection("auth_tokens");
+  const recentRequest = await tokens.findOne({
+    purpose: "password-reset",
+    userId: user._id,
+    requestedAt: { $gt: new Date(Date.now() - 2 * 60 * 1000) },
+  });
+  if (recentRequest) return null;
+  const { token, hash } = auth.createToken();
+  const resetUrl = accountActionUrl("reset", token);
+  await tokens.deleteMany({ purpose: "password-reset", userId: user._id });
+  await tokens.insertOne({
+    _id: hash,
+    purpose: "password-reset",
+    userId: user._id,
+    requestedAt: now(),
+    expiresAt: new Date(Date.now() + RESET_TTL_MS),
+  });
+  return { hash, resetUrl, token, tokens };
+}
+
+async function draftSystemAdminPasswordReset(user, database = db) {
+  const reset = await issueSystemAdminPasswordReset(user, database);
+  if (!reset) return null;
+  return accountEmailDraft(
+    user.email,
+    "Reset your MedTrack password",
+    "Reset your MedTrack password",
+    "Use this one-time link to choose a new password for your administrator account.",
+    reset.token,
+    "reset",
+  );
+}
+
 async function requestPasswordReset(user, manager) {
   const { token, hash } = auth.createToken();
-  const isStaff = user.role !== "manager";
+  const isStaff = user.role !== "manager" && user.role !== "system_admin";
   const mailtoUrl = accountEmailDraft(
     manager.email,
     isStaff ? "Staff password reset" : "Manager account password reset",
@@ -420,28 +722,69 @@ async function requestPasswordReset(user, manager) {
   return mailtoUrl;
 }
 
-async function passwordResetRequestDraft(email) {
-  const managerAccount = await db.collection("users").findOne({
+async function passwordResetRequestDraft(
+  email,
+  database = db,
+  smtpFactory = createSmtpMailer,
+  localRequest = false,
+  env = process.env,
+) {
+  const managerAccount = await database.collection("users").findOne({
     email,
-    role: "manager",
+    role: { $in: ["manager", "system_admin"] },
     active: true,
   });
-  const filter = { role: "manager", active: true };
+  if (managerAccount?.role === "system_admin") {
+    if (!(env.SMTP_HOST || "").trim()) {
+      if (!localRequest) {
+        throw new BusinessError("Configure SMTP to send administrator reset links to remote users.", 503);
+      }
+      const mailto = await draftSystemAdminPasswordReset(managerAccount, database);
+      if (!mailto) {
+        return {
+          message: "A reset link was requested recently. Check your inbox or existing email draft, or try again in two minutes.",
+        };
+      }
+      return {
+        mailtoUrl: mailto,
+        message: "Open the email app and send the reset link to your administrator email.",
+      };
+    }
+    await sendSystemAdminPasswordReset(managerAccount, database, smtpFactory);
+    return {
+      message: "If a reset was not already requested recently, instructions have been sent to the administrator email.",
+    };
+  }
+  const filter = { role: "system_admin", active: true };
   if (managerAccount) filter._id = { $ne: managerAccount._id };
-  const manager = await db.collection("users")
+  const manager = await database.collection("users")
     .find(filter)
     .sort({ createdAt: 1 })
     .limit(1)
     .next();
   if (!manager) {
-    throw new BusinessError("Ask another manager or your system administrator to reset this account.", 503);
+    throw new BusinessError("Ask the system administrator to restore access to this account.", 503);
   }
   const subject = "Medicine Tracking System password reset request";
   const body = `Please review a password reset request for the account ${email}. If it belongs to MedTrack, sign in and create a reset link from Staff accounts. This request does not contain a password reset link.`;
   return {
     mailtoUrl: mailtoUrl(manager.email, subject, body),
-    message: "Open your mail app and send this request. A manager must create the reset link from Staff accounts.",
+    message: "Open your mail app and send this request. The system administrator must create the reset link from Staff accounts.",
   };
+}
+
+function isLoopbackRequest(request) {
+  const address = request.socket.remoteAddress;
+  let publicHost = "";
+  try {
+    publicHost = new URL(PUBLIC_BASE_URL).hostname;
+  } catch {
+    return false;
+  }
+  const loopbackHosts = ["127.0.0.1", "localhost", "[::1]"];
+  return HOST === "127.0.0.1"
+    && loopbackHosts.includes(publicHost)
+    && ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(address);
 }
 
 async function routeAuth(request, response, parts, body) {
@@ -449,7 +792,9 @@ async function routeAuth(request, response, parts, body) {
   const route = parts.join("/");
   if (method === "GET" && route === "auth/status") {
     return sendJson(response, 200, {
-      initialized: await db.collection("users").countDocuments({ role: "manager" }) > 0,
+      initialized: await db.collection("users").countDocuments({
+        role: { $in: ["system_admin", "manager"] },
+      }) > 0,
     });
   }
   if (method === "POST" && route === "auth/bootstrap") {
@@ -457,7 +802,7 @@ async function routeAuth(request, response, parts, body) {
       { _id: "bootstrap", complete: false },
       { $set: { complete: true } },
     );
-    if (!setup.modifiedCount) throw new BusinessError("Initial manager setup has already been completed.", 409);
+    if (!setup.modifiedCount) throw new BusinessError("Initial system administrator setup has already been completed.", 409);
     try {
       const email = auth.normalizeEmail(body.email);
       const passwordHash = await auth.hashPassword(body.password);
@@ -465,12 +810,16 @@ async function routeAuth(request, response, parts, body) {
         name: text(body.name, "Name", 2),
         email,
         passwordHash,
-        role: "manager",
+        role: "system_admin",
         active: true,
         createdAt: now(),
       };
       const result = await db.collection("users").insertOne(user);
       user._id = result.insertedId;
+      await writeAuditLog(user, "bootstrap", "users", String(user._id), {
+        email,
+        role: "system_admin",
+      });
       await createSession(user, response);
       return sendJson(response, 201, { user: publicUser(user) });
     } catch (error) {
@@ -499,16 +848,18 @@ async function routeAuth(request, response, parts, body) {
   }
   if (method === "POST" && route === "auth/invitations") {
     const manager = await currentUser(request);
-    requireRole(manager, ["manager"]);
+    requireManagerAccess(manager);
     const email = auth.normalizeEmail(body.email);
     const name = text(body.name, "Name", 2);
-    const role = choice(body.role, ["manager", "receptionist", "doctor"], "Role");
-    const healthCentreId = role === "manager"
-      ? undefined
-      : integer(body.healthCentreId, "Health centre", { minimum: 0 });
-    if (healthCentreId !== undefined) {
-      await requireDocument("healthcentres", healthCentreId, "Health centre");
+    const roles = isSystemAdmin(manager) ? ["manager"] : ["receptionist", "doctor"];
+    const role = choice(body.role, roles, "Role");
+    const healthCentreId = isSystemAdmin(manager)
+      ? integer(body.healthCentreId, "Health centre", { minimum: 0 })
+      : manager.healthCentreId;
+    if (!Number.isSafeInteger(healthCentreId)) {
+      throw new BusinessError("Assign this manager account to a health centre before inviting staff.", 409);
     }
+    await requireDocument("healthcentres", healthCentreId, "Health centre");
     if (await db.collection("users").findOne({ email })) {
       throw new BusinessError("An account already uses this email address.", 409);
     }
@@ -522,7 +873,7 @@ async function routeAuth(request, response, parts, body) {
       role,
       expiresAt: new Date(Date.now() + INVITATION_TTL_MS),
     };
-    if (healthCentreId !== undefined) invitation.healthCentreId = healthCentreId;
+    invitation.healthCentreId = healthCentreId;
     await db.collection("auth_tokens").insertOne(invitation);
     try {
       const mailtoUrl = accountEmailDraft(
@@ -533,6 +884,10 @@ async function routeAuth(request, response, parts, body) {
         token,
         "invite",
       );
+      await writeAuditLog(manager, "invite", "users", email, {
+        role,
+        healthCentreId,
+      });
       return sendJson(response, 202, {
         ok: true,
         mailtoUrl,
@@ -568,8 +923,13 @@ async function routeAuth(request, response, parts, body) {
   }
   if (method === "POST" && route === "auth/forgot-password") {
     const email = auth.normalizeEmail(body.email);
-    const request = await passwordResetRequestDraft(email);
-    return sendJson(response, 202, { ok: true, ...request });
+    const resetRequest = await passwordResetRequestDraft(
+      email,
+      db,
+      createSmtpMailer,
+      isLoopbackRequest(request),
+    );
+    return sendJson(response, 202, { ok: true, ...resetRequest });
   }
   if (method === "POST" && route === "auth/reset-password") {
     const tokenHash = auth.hashToken(body.token);
@@ -597,7 +957,11 @@ async function routeAuth(request, response, parts, body) {
     await db.collection("auth_tokens").deleteMany({ userId: reset.userId, purpose: "password-reset" });
     await db.collection("sessions").deleteMany({ userId: reset.userId });
     if (selfReset) setSessionCookie(response, "", 0);
-    return sendJson(response, 200, { ok: true, selfReset });
+    return sendJson(response, 200, {
+      ok: true,
+      selfReset,
+      systemAdmin: target.role === "system_admin",
+    });
   }
   if (method === "POST" && route === "auth/change-email") {
     const user = await currentUser(request);
@@ -696,6 +1060,82 @@ function buildSupplier(input) {
   };
 }
 
+const REQUEST_STATUS_TRANSITIONS = {
+  pending: ["approved", "rejected", "cancelled"],
+  approved: ["in_progress", "completed", "cancelled"],
+  in_progress: ["completed", "cancelled"],
+  rejected: [],
+  completed: [],
+  cancelled: [],
+};
+
+/** Validate a supplier or inter-centre request and initialize its progress history. */
+function buildRequest(input, manager, recipientName) {
+  const requestType = choice(input.requestType, ["supplier", "transfer"], "Request type");
+  const medicineId = integer(input.medicineId, "Medicine", { minimum: 0 });
+  const quantity = integer(input.quantity, "Quantity", { minimum: 1 });
+  const recipientEmail = requestType === "supplier" ? auth.normalizeEmail(input.recipientEmail) : null;
+  const at = now();
+  const request = {
+    _id: crypto.randomUUID(),
+    requestType,
+    medicineId,
+    quantity,
+    recipientName: text(recipientName, "Recipient", 2),
+    status: "pending",
+    createdById: String(manager._id),
+    createdByName: manager.name,
+    createdAt: at,
+    updatedAt: at,
+    history: [{
+      status: "pending",
+      at,
+      by: String(manager._id),
+      byName: manager.name,
+      note: "Request submitted.",
+    }],
+  };
+  if (requestType === "supplier") {
+    request.recipientEmail = recipientEmail;
+    request.supplierId = integer(input.supplierId, "Supplier", { minimum: 0 });
+    request.centreId = integer(input.centreId, "Health centre", { minimum: 0 });
+  } else {
+    request.sourceCentreId = integer(input.sourceCentreId, "Source health centre", { minimum: 0 });
+    request.destinationCentreId = integer(input.destinationCentreId, "Destination health centre", { minimum: 0 });
+    if (request.sourceCentreId === request.destinationCentreId) {
+      throw new BusinessError("Source and destination health centres must be different.");
+    }
+  }
+  return request;
+}
+
+function requestsVisibleTo(user) {
+  if (isSystemAdmin(user)) return {};
+  if (user.healthCentreId == null) return {};
+  return {
+    $or: [
+      { createdById: String(user._id) },
+      { requestType: "supplier", centreId: user.healthCentreId },
+      { requestType: "transfer", sourceCentreId: user.healthCentreId },
+      { requestType: "transfer", destinationCentreId: user.healthCentreId },
+    ],
+  };
+}
+
+function canUpdateRequestStatus(user, request, status) {
+  if (!hasManagerAccess(user)) return false;
+  if (isSystemAdmin(user)) return true;
+  if (user.healthCentreId == null) return false;
+  const isCreator = request.createdById === String(user._id);
+  if (request.requestType === "transfer") {
+    const isSourceManager = user.healthCentreId === request.sourceCentreId;
+    const isDestinationManager = user.healthCentreId === request.destinationCentreId;
+    return (["approved", "rejected", "in_progress"].includes(status) && isDestinationManager)
+      || (["completed", "cancelled"].includes(status) && (isSourceManager || isCreator));
+  }
+  return isCreator || user.healthCentreId === request.centreId;
+}
+
 /** Return an aggregation that joins stock to medicine and health-centre names. */
 function stockPipeline(match = null) {
   const pipeline = [
@@ -729,6 +1169,7 @@ function stockPipeline(match = null) {
         quantity: 1,
         minLevel: "$medicineDocument.minLevel",
         expiry: 1,
+        quarantinedAt: 1,
       },
     },
   ];
@@ -739,10 +1180,10 @@ function stockPipeline(match = null) {
 
 /** Return stock rows decorated with low-stock, expired, and expiry-window flags. */
 function decorateStock(records) {
-  const current = now();
+  const current = utcDayStart(now());
   const cutoff = current.getTime() + 90 * 24 * 60 * 60 * 1000;
   return records.map((record) => {
-    const expiresAt = new Date(record.expiry).getTime();
+    const expiresAt = utcDayStart(record.expiry).getTime();
     const flags = [];
     if (record.quantity < record.minLevel) flags.push("LOW");
     if (expiresAt < current.getTime()) flags.push("EXPIRED");
@@ -751,9 +1192,42 @@ function decorateStock(records) {
   });
 }
 
+async function listStockRecords(user, filter = "all", search = "", database = db) {
+  const scope = isSystemAdmin(user) ? null : { centreId: user.healthCentreId };
+  const active = decorateStock(
+    await database.collection("stockrecords").aggregate(stockPipeline(scope)).toArray(),
+  );
+  const quarantined = filter === "expired"
+    ? (await database.collection("expired_stock").aggregate(stockPipeline(scope)).toArray())
+      .map((record) => ({ ...record, expiry: new Date(record.expiry), flags: ["EXPIRED"], quarantined: true }))
+    : [];
+  const searchTerm = search.trim().toLocaleLowerCase();
+  return [...active, ...quarantined].filter((record) => {
+    const filterMatch = filter === "all" || record.flags.includes(filter.toUpperCase());
+    const searchMatch = !searchTerm
+      || record.centre.toLocaleLowerCase().includes(searchTerm)
+      || record.medicine.toLocaleLowerCase().includes(searchTerm);
+    return filterMatch && searchMatch;
+  });
+}
+
+async function listQuarantinedStock(user, database = db) {
+  const scope = isSystemAdmin(user) ? null : { centreId: user.healthCentreId };
+  const records = await database.collection("expired_stock")
+    .aggregate(stockPipeline(scope))
+    .toArray();
+  return records.map((record) => ({
+    ...record,
+    expiry: new Date(record.expiry),
+    quarantinedAt: new Date(record.quarantinedAt),
+    flags: ["EXPIRED"],
+    quarantined: true,
+  }));
+}
+
 /** Write a stock movement audit record within the caller's transaction. */
-async function logMovement(session, type, medicineId, quantity, extra = {}) {
-  await db.collection("stock_movements").insertOne(
+async function logMovement(session, type, medicineId, quantity, extra = {}, database = db) {
+  await database.collection("stock_movements").insertOne(
     { type, medicineId, quantity, at: now(), ...extra },
     sessionOptions(session),
   );
@@ -762,7 +1236,7 @@ async function logMovement(session, type, medicineId, quantity, extra = {}) {
 /** Decrement stock only when enough units are available. */
 async function takeStock(session, centreId, medicineId, quantity, { unexpired = false } = {}) {
   const filter = { centreId, medicineId, quantity: { $gte: quantity } };
-  if (unexpired) filter.expiry = { $gte: now() };
+  if (unexpired) filter.expiry = { $gte: utcDayStart(now()) };
   const result = await db.collection("stockrecords").updateOne(
     filter,
     { $inc: { quantity: -quantity }, $set: { recorded: now() } },
@@ -773,9 +1247,50 @@ async function takeStock(session, centreId, medicineId, quantity, { unexpired = 
   }
 }
 
-/** Add stock to a location, creating its record if it has no prior stock. */
-async function putStock(session, centreId, medicineId, quantity, expiry) {
-  await db.collection("stockrecords").updateOne(
+async function quarantineExpiredStock(session, record, database = db) {
+  const expiredStock = database.collection("expired_stock");
+  const archived = await expiredStock.updateOne(
+    { _id: record._id },
+    { $setOnInsert: { ...record, quarantinedAt: now() } },
+    { upsert: true, ...sessionOptions(session) },
+  );
+  const removed = await database.collection("stockrecords").deleteOne(
+    {
+      _id: record._id,
+      centreId: record.centreId,
+      medicineId: record.medicineId,
+      quantity: record.quantity,
+      expiry: record.expiry,
+    },
+    sessionOptions(session),
+  );
+  if (!removed.deletedCount) {
+    if (!session && archived.upsertedCount) {
+      await expiredStock.deleteOne({ _id: record._id });
+    }
+    throw new BusinessError("Stock changed while expired units were being quarantined.", 409);
+  }
+  await logMovement(
+    session,
+    "EXPIRE",
+    record.medicineId,
+    record.quantity,
+    { centreId: record.centreId, reason: "expired_stock_quarantined" },
+    database,
+  );
+}
+
+/** Add valid stock and quarantine an expired record before replenishing it. */
+async function putStock(session, centreId, medicineId, quantity, expiry, database = db) {
+  const stock = database.collection("stockrecords");
+  const existing = await stock.findOne({ centreId, medicineId }, sessionOptions(session));
+  if (existing && utcDayStart(existing.expiry) < utcDayStart(now()) && existing.quantity > 0) {
+    await quarantineExpiredStock(session, existing, database);
+  } else if (existing && utcDayStart(existing.expiry) < utcDayStart(now())) {
+    await stock.deleteOne({ _id: existing._id }, sessionOptions(session));
+  }
+
+  await stock.updateOne(
     { centreId, medicineId },
     {
       $inc: { quantity },
@@ -924,6 +1439,52 @@ function entityCollection(name) {
   return db.collection(name);
 }
 
+function archiveMetadata(resource, record, actor) {
+  const centreId = record.healthCentreId ?? record.centreId
+    ?? (resource === "healthcentres" ? record._id : undefined);
+  return {
+    _id: crypto.randomUUID(),
+    resource,
+    recordId: record._id,
+    record: { ...record },
+    deletedAt: now(),
+    deletedById: String(actor._id),
+    deletedByName: actor.name,
+    ...(centreId === undefined ? {} : { healthCentreId: centreId }),
+  };
+}
+
+async function writeAuditLog(actor, action, resource, recordId, details = {}, session, database = db) {
+  await database.collection("audit_logs").insertOne({
+    actorId: String(actor._id),
+    actorName: actor.name,
+    action,
+    resource,
+    ...(recordId === undefined ? {} : { recordId }),
+    ...(actor.healthCentreId === undefined ? {} : { healthCentreId: actor.healthCentreId }),
+    at: now(),
+    details,
+  }, sessionOptions(session));
+}
+
+async function archiveAndDelete(resource, record, actor, session) {
+  const archive = archiveMetadata(resource, record, actor);
+  await db.collection("record_archive").insertOne(archive, sessionOptions(session));
+  try {
+    const result = await db.collection(resource).deleteOne(
+      { _id: record._id },
+      sessionOptions(session),
+    );
+    if (!result.deletedCount) {
+      throw new BusinessError("The record changed before it could be archived.", 409);
+    }
+  } catch (error) {
+    if (!session) await db.collection("record_archive").deleteOne({ _id: archive._id });
+    throw error;
+  }
+  return archive;
+}
+
 /** Require a medicines or centres document and return it for subsequent checks. */
 async function findRequired(collectionName, id, label, session) {
   const document = await db.collection(collectionName).findOne(
@@ -936,21 +1497,19 @@ async function findRequired(collectionName, id, label, session) {
 
 /** Return the current stock, joined entity lists, and dashboard data. */
 async function dashboardData(user = null) {
-  const centreFilter = user && user.role !== "manager"
+  const centreFilter = user && !isSystemAdmin(user)
     ? { _id: user.healthCentreId }
     : {};
-  const stockFilter = user && user.role !== "manager"
+  const stockFilter = user && !isSystemAdmin(user)
     ? { centreId: user.healthCentreId }
     : null;
-  const movementFilter = user && user.role !== "manager"
+  const movementFilter = user && !isSystemAdmin(user)
     ? { centreId: user.healthCentreId }
     : {};
   const [centres, medicines, suppliers, rawStock, movements] = await Promise.all([
     db.collection("healthcentres").find(centreFilter).sort({ _id: 1 }).toArray(),
     db.collection("medicines").find({}).sort({ _id: 1 }).toArray(),
-    user && user.role !== "manager"
-      ? Promise.resolve([])
-      : db.collection("suppliers").find({}).sort({ _id: 1 }).toArray(),
+    db.collection("suppliers").find({}).sort({ _id: 1 }).toArray(),
     db.collection("stockrecords").aggregate(stockPipeline(stockFilter)).toArray(),
     db.collection("stock_movements").find(movementFilter).sort({ at: -1 }).limit(10).toArray(),
   ]);
@@ -1013,7 +1572,7 @@ function buildPatient(input, healthCentreId) {
 
 async function patientById(user, patientId) {
   const id = integer(patientId, "Patient ID", { minimum: 0 });
-  const filter = user.role === "manager"
+  const filter = isSystemAdmin(user)
     ? { _id: id }
     : { _id: id, healthCentreId: user.healthCentreId };
   const patient = await db.collection("patients").findOne(filter);
@@ -1101,7 +1660,7 @@ async function dispenseMedicine(input) {
   await runAtomic(async (session) => {
     await requireDocument("healthcentres", centreId, "Health centre", session);
     await requireDocument("medicines", medicineId, "Medicine", session);
-    await takeStock(session, centreId, medicineId, quantity);
+    await takeStock(session, centreId, medicineId, quantity, { unexpired: true });
     await logMovement(session, "DISPENSE", medicineId, quantity, { centreId, patientRef });
   });
 }
@@ -1113,6 +1672,9 @@ async function receiveDelivery(input) {
   const medicineId = integer(input.medicineId, "Medicine", { minimum: 0 });
   const quantity = integer(input.quantity, "Quantity", { minimum: 1 });
   const expiry = dateValue(input.expiry, "Expiry date");
+  if (utcDayStart(expiry) < utcDayStart(now())) {
+    throw new BusinessError("Cannot receive stock that is already expired.");
+  }
   await runAtomic(async (session) => {
     const supplier = await findRequired("suppliers", supplierId, "Supplier", session);
     if (!supplier.supplies.includes(medicineId)) {
@@ -1143,7 +1705,7 @@ async function transferStock(input) {
       sessionOptions(session),
     );
     if (!source) throw new BusinessError("The source health centre has no record for this medicine.");
-    await takeStock(session, sourceId, medicineId, quantity);
+    await takeStock(session, sourceId, medicineId, quantity, { unexpired: true });
     await putStock(session, destinationId, medicineId, quantity, source.expiry);
     await logMovement(session, "TRANSFER", medicineId, quantity, {
       fromCentreId: sourceId,
@@ -1188,13 +1750,7 @@ async function createStock(input) {
   await runAtomic(async (session) => {
     await requireDocument("healthcentres", centreId, "Health centre", session);
     await requireDocument("medicines", medicineId, "Medicine", session);
-    await db.collection("stockrecords").insertOne({
-      centreId,
-      medicineId,
-      quantity,
-      expiry,
-      recorded: now(),
-    }, sessionOptions(session));
+    await putStock(session, centreId, medicineId, quantity, expiry);
     await logMovement(session, "RECEIVE", medicineId, quantity, {
       centreId,
       note: "Initial stock record",
@@ -1225,23 +1781,123 @@ async function updateStock(centreId, medicineId, input) {
   });
 }
 
-/** Remove an entity and dependent documents inside a transaction when possible. */
-async function deleteEntity(name, id) {
+/** Preserve a record snapshot before removing it from active application data. */
+async function deleteEntity(name, id, actor) {
   const collection = entityCollection(name);
   await runAtomic(async (session) => {
-    await findRequired(name, id, name.slice(0, -1), session);
+    const record = await findRequired(name, id, name.slice(0, -1), session);
     if (name === "healthcentres") {
-      await db.collection("stockrecords").deleteMany({ centreId: id }, sessionOptions(session));
-    } else if (name === "medicines") {
-      await db.collection("stockrecords").deleteMany({ medicineId: id }, sessionOptions(session));
-      await db.collection("suppliers").updateMany(
-        {},
-        { $pull: { supplies: id } },
+      const stock = await db.collection("stockrecords").find({ centreId: id }, sessionOptions(session)).toArray();
+      for (const row of stock) await archiveAndDelete("stockrecords", row, actor, session);
+      const expiredStock = await db.collection("expired_stock")
+        .find({ centreId: id }, sessionOptions(session)).toArray();
+      for (const row of expiredStock) await archiveAndDelete("expired_stock", row, actor, session);
+      const patients = await db.collection("patients")
+        .find({ healthCentreId: id }, sessionOptions(session)).toArray();
+      for (const patient of patients) {
+        const visits = await db.collection("patient_visits")
+          .find({ patientId: patient._id }, sessionOptions(session)).toArray();
+        for (const visit of visits) await archiveAndDelete("patient_visits", visit, actor, session);
+        await archiveAndDelete("patients", patient, actor, session);
+      }
+      await db.collection("users").updateMany(
+        { healthCentreId: id, active: true },
+        { $set: { active: false, disabledByCentreArchiveAt: now() } },
         sessionOptions(session),
       );
+    } else if (name === "medicines") {
+      const stock = await db.collection("stockrecords").find({ medicineId: id }, sessionOptions(session)).toArray();
+      for (const row of stock) await archiveAndDelete("stockrecords", row, actor, session);
+      const expiredStock = await db.collection("expired_stock")
+        .find({ medicineId: id }, sessionOptions(session)).toArray();
+      for (const row of expiredStock) await archiveAndDelete("expired_stock", row, actor, session);
     }
-    await collection.deleteOne({ _id: id }, sessionOptions(session));
+    await archiveAndDelete(name, record, actor, session);
+    await writeAuditLog(actor, "archive", name, id, { cascade: name === "healthcentres" || name === "medicines" }, session);
   });
+}
+
+async function ensureRestorableRecord(resource, record, database) {
+  const collection = database.collection(resource);
+  if (await collection.findOne({ _id: record._id })) {
+    throw new BusinessError("Cannot restore this item because its original ID is already in use.", 409);
+  }
+  if (["healthcentres", "medicines", "suppliers"].includes(resource)
+    && await collection.findOne({ name: record.name })) {
+    throw new BusinessError("Cannot restore this item because its original name is already in use.", 409);
+  }
+  if (resource === "stockrecords"
+    && await collection.findOne({ centreId: record.centreId, medicineId: record.medicineId })) {
+    throw new BusinessError("A stock record for this centre and medicine already exists.", 409);
+  }
+}
+
+async function restoreRequiredRecord(resource, recordId, label, actor, database, restoring) {
+  if (await database.collection(resource).findOne({ _id: recordId })) return;
+  const dependency = await database.collection("record_archive").findOne({
+    resource,
+    recordId,
+    restoredAt: { $exists: false },
+  }, { sort: { deletedAt: 1 } });
+  if (!dependency) {
+    throw new BusinessError(`Cannot restore this item because its required ${label} is unavailable.`, 409);
+  }
+  await restoreArchivedRecord(dependency._id, actor, database, restoring);
+}
+
+async function restoreArchivedRecord(archiveId, actor, database = db, restoring = new Set()) {
+  const archiveKey = String(archiveId);
+  if (restoring.has(archiveKey)) {
+    throw new BusinessError("A circular restore dependency was detected.", 409);
+  }
+  const archived = await database.collection("record_archive").findOne({ _id: archiveId });
+  if (!archived) throw new BusinessError("Archived record not found.", 404);
+  if (archived.restoredAt) throw new BusinessError("This record has already been restored.", 409);
+
+  const { resource, record } = archived;
+  const allowedResources = new Set([...Object.keys(ID_BASE), "patient_visits", "stockrecords", "expired_stock"]);
+  if (!allowedResources.has(resource)) {
+    throw new BusinessError("This archived record type cannot be restored.", 400);
+  }
+  restoring.add(archiveKey);
+  try {
+    await ensureRestorableRecord(resource, record, database);
+    if (resource === "stockrecords" || resource === "expired_stock") {
+      await restoreRequiredRecord("healthcentres", record.centreId, "health centre", actor, database, restoring);
+      await restoreRequiredRecord("medicines", record.medicineId, "medicine", actor, database, restoring);
+    } else if (resource === "patient_visits") {
+      await restoreRequiredRecord("patients", record.patientId, "patient", actor, database, restoring);
+    } else if (resource === "patients") {
+      await restoreRequiredRecord("healthcentres", record.healthCentreId, "health centre", actor, database, restoring);
+    }
+
+    await database.collection(resource).insertOne(record);
+    const restoredAt = now();
+    const result = await database.collection("record_archive").updateOne(
+      { _id: archiveId, restoredAt: { $exists: false } },
+      {
+        $set: {
+          restoredAt,
+          restoredById: String(actor._id),
+          restoredByName: actor.name,
+        },
+      },
+    );
+    if (!result.modifiedCount) {
+      await database.collection(resource).deleteOne({ _id: record._id });
+      throw new BusinessError("This record was restored in another session.", 409);
+    }
+    if (resource === "healthcentres") {
+      await database.collection("users").updateMany(
+        { healthCentreId: record._id, disabledByCentreArchiveAt: { $exists: true } },
+        { $set: { active: true }, $unset: { disabledByCentreArchiveAt: "" } },
+      );
+    }
+    await writeAuditLog(actor, "restore", resource, record._id, { archiveId }, undefined, database);
+    return { resource, recordId: record._id };
+  } finally {
+    restoring.delete(archiveKey);
+  }
 }
 
 /** Route the supported JSON API requests to database operations. */
@@ -1257,11 +1913,172 @@ async function routeApi(request, response, url, user) {
     return sendJson(response, 200, { connected: true, database: DB_NAME, transactionsSupported });
   }
   if (!user) throw new BusinessError("Sign in to continue.", 401);
-  if (parts[0] === "staff") {
-    requireRole(user, ["manager"]);
+  if (parts[0] === "expired-stock") {
+    requireManagerAccess(user);
     if (method === "GET" && parts.length === 1) {
+      return sendJson(response, 200, await listQuarantinedStock(user));
+    }
+    throw new BusinessError("The requested expired-stock route does not exist.", 404);
+  }
+  if (parts[0] === "archive") {
+    requireSystemAdmin(user);
+    if (method === "GET" && parts.length === 1) {
+      const filter = {};
+      const resource = url.searchParams.get("resource");
+      if (resource) filter.resource = resource;
+      if (url.searchParams.get("includeRestored") !== "true") {
+        filter.restoredAt = { $exists: false };
+      }
+      const records = await db.collection("record_archive")
+        .find(filter)
+        .sort({ deletedAt: -1 })
+        .limit(500)
+        .toArray();
+      return sendJson(response, 200, records.map((entry) => {
+        const record = { ...entry.record };
+        delete record.passwordHash;
+        return { ...entry, record };
+      }));
+    }
+    if (method === "POST" && parts.length === 3 && parts[2] === "restore") {
+      const restored = await restoreArchivedRecord(parts[1], user);
+      return sendJson(response, 200, { ok: true, ...restored });
+    }
+    throw new BusinessError("The requested archive route does not exist.", 404);
+  }
+  if (parts[0] === "audit") {
+    requireSystemAdmin(user);
+    if (method === "GET" && parts.length === 1) {
+      const logs = await db.collection("audit_logs")
+        .find({})
+        .sort({ at: -1 })
+        .limit(500)
+        .toArray();
+      return sendJson(response, 200, logs);
+    }
+    throw new BusinessError("The requested audit route does not exist.", 404);
+  }
+  if (parts[0] === "requests") {
+    requireManagerAccess(user);
+    const collection = db.collection("requests");
+    if (method === "GET" && parts.length === 1) {
+      return sendJson(response, 200, await collection.find(requestsVisibleTo(user))
+        .sort({ updatedAt: -1 })
+        .limit(500)
+        .toArray());
+    }
+    if (method === "POST" && parts.length === 1) {
+      const requestType = choice(body.requestType, ["supplier", "transfer"], "Request type");
+      const medicineId = integer(body.medicineId, "Medicine", { minimum: 0 });
+      const medicine = await findRequired("medicines", medicineId, "Medicine");
+      let recipientName;
+      let supplier = null;
+      let sourceCentre = null;
+      let destinationCentre = null;
+      if (requestType === "supplier") {
+        const supplierId = integer(body.supplierId, "Supplier", { minimum: 0 });
+        const centreId = integer(body.centreId, "Health centre", { minimum: 0 });
+        requireCentreAccess(user, centreId);
+        supplier = await findRequired("suppliers", supplierId, "Supplier");
+        if (!supplier.supplies.includes(medicineId)) {
+          throw new BusinessError(`${supplier.name} does not supply the selected medicine.`);
+        }
+        await requireDocument("healthcentres", centreId, "Health centre");
+        recipientName = supplier.name;
+      } else {
+        const sourceCentreId = integer(body.sourceCentreId, "Source health centre", { minimum: 0 });
+        const destinationCentreId = integer(body.destinationCentreId, "Destination health centre", { minimum: 0 });
+        if (sourceCentreId === destinationCentreId) {
+          throw new BusinessError("Source and destination health centres must be different.");
+        }
+        requireCentreAccess(user, sourceCentreId);
+        sourceCentre = await findRequired("healthcentres", sourceCentreId, "Source health centre");
+        destinationCentre = await findRequired("healthcentres", destinationCentreId, "Destination health centre");
+        const destinationManager = await db.collection("users").findOne({
+          role: "manager",
+          healthCentreId: destinationCentreId,
+          active: true,
+        }, { projection: { _id: 1 } });
+        if (!destinationManager) {
+          throw new BusinessError("No active manager is assigned to the destination centre. Assign a manager in Staff accounts first.");
+        }
+        recipientName = destinationCentre.name;
+      }
+
+      const requestRecord = buildRequest(body, user, recipientName);
+      await collection.insertOne(requestRecord);
+      if (requestType === "transfer") {
+        return sendJson(response, 201, {
+          request: requestRecord,
+          message: "Transfer request sent to the destination centre's manager inbox in MedTrack.",
+        });
+      }
+      const subject = `Medicine order request: ${medicine.name}`;
+      const details = `Supplier: ${supplier.name}\nDeliver to: ${recipientName}\nMedicine: ${medicine.name}\nQuantity: ${requestRecord.quantity} ${medicine.unit}`;
+      const mailto = mailtoUrl(
+        requestRecord.recipientEmail,
+        subject,
+        `Hello ${recipientName},\n\n${user.name} has submitted a medicine supplier request.\n${details}\n\nPlease reply with your decision. The request is recorded in MedTrack as pending.`,
+      );
+      return sendJson(response, 201, {
+        request: requestRecord,
+        mailtoUrl: mailto,
+        message: "Request saved as pending. Open the email draft, review it, and send it.",
+      });
+    }
+    if (method === "PATCH" && parts.length === 2) {
+      const current = await collection.findOne({ _id: parts[1] });
+      if (!current) throw new BusinessError("Request not found.", 404);
+      const status = choice(body.status, Object.keys(REQUEST_STATUS_TRANSITIONS), "Status");
+      const allowedStatuses = REQUEST_STATUS_TRANSITIONS[current.status] || [];
+      if (!allowedStatuses.includes(status)) {
+        throw new BusinessError(`A ${current.status.replace("_", " ")} request cannot move to ${status.replace("_", " ")}.`);
+      }
+      if (!canUpdateRequestStatus(user, current, status)) {
+        throw new BusinessError(
+          current.requestType === "transfer"
+            ? "Only the destination manager can respond to a transfer request; the requesting centre can complete or cancel it."
+            : "You cannot update a supplier request for another health centre.",
+          403,
+        );
+      }
+      let note = "";
+      if (body.note != null && body.note !== "") {
+        note = text(body.note, "Progress note");
+        if (note.length > 500) throw new BusinessError("Progress note cannot exceed 500 characters.");
+      }
+      const at = now();
+      const changed = await collection.updateOne(
+        { _id: current._id, status: current.status },
+        {
+          $set: { status, updatedAt: at },
+          $push: {
+            history: {
+              status,
+              at,
+              by: String(user._id),
+              byName: user.name,
+              note,
+            },
+          },
+        },
+      );
+      if (!changed.modifiedCount) {
+        throw new BusinessError("This request changed in another session. Refresh and try again.", 409);
+      }
+      const updated = await collection.findOne({ _id: current._id });
+      return sendJson(response, 200, { request: updated });
+    }
+    throw new BusinessError("The requested request route does not exist.", 404);
+  }
+  if (parts[0] === "staff") {
+    requireManagerAccess(user);
+    if (method === "GET" && parts.length === 1) {
+      const filter = isSystemAdmin(user)
+        ? {}
+        : { healthCentreId: user.healthCentreId, role: { $in: ["manager", "receptionist", "doctor"] } };
       const staff = await db.collection("users").find(
-        {},
+        filter,
         { projection: { passwordHash: 0 } },
       ).sort({ createdAt: -1 }).toArray();
       return sendJson(response, 200, staff.map(publicUser).map((account, index) => ({
@@ -1278,13 +2095,20 @@ async function routeApi(request, response, url, user) {
       });
       if (!account) throw new BusinessError("Active staff account not found.", 404);
       if (String(account._id) === String(user._id)) {
-        throw new BusinessError("Ask another manager to reset your manager account password.");
+        throw new BusinessError("A system administrator cannot reset their own account.");
       }
-      const mailtoUrl = await requestPasswordReset(account, user);
+      if (!isSystemAdmin(user)
+        && (account.healthCentreId !== user.healthCentreId || !["receptionist", "doctor"].includes(account.role))) {
+        throw new BusinessError("You can only manage staff assigned to your health centre.", 403);
+      }
+      const systemAdmin = await db.collection("users").findOne({ role: "system_admin", active: true });
+      if (!systemAdmin) throw new BusinessError("No active system administrator can receive the reset link.", 503);
+      const mailtoUrl = await requestPasswordReset(account, systemAdmin);
+      await writeAuditLog(user, "password_reset_requested", "users", String(account._id));
       return sendJson(response, 202, {
         ok: true,
         mailtoUrl,
-        message: "Open the email draft addressed to your manager account, review it, and send the reset link.",
+        message: "Open the email draft addressed to the system administrator, review it, and send the reset link.",
       });
     }
     if (method === "PATCH" && parts.length === 2) {
@@ -1292,13 +2116,30 @@ async function routeApi(request, response, url, user) {
       const account = await db.collection("users").findOne({ _id: new ObjectId(parts[1]) });
       if (!account) throw new BusinessError("Staff account not found.", 404);
       if (String(account._id) === String(user._id)) {
-        throw new BusinessError("You cannot deactivate your own account.");
+        throw new BusinessError("You cannot change or disable your own account here.");
+      }
+      if (Object.hasOwn(body, "healthCentreId")) {
+        requireSystemAdmin(user);
+        if (account.role !== "manager") throw new BusinessError("Only centre manager accounts can be reassigned.");
+        const healthCentreId = integer(body.healthCentreId, "Health centre", { minimum: 0 });
+        await requireDocument("healthcentres", healthCentreId, "Health centre");
+        await db.collection("users").updateOne(
+          { _id: account._id },
+          { $set: { healthCentreId } },
+        );
+        await writeAuditLog(user, "centre_assignment_changed", "users", String(account._id), { healthCentreId });
+        return sendJson(response, 200, { ok: true });
       }
       if (typeof body.active !== "boolean") {
         throw new BusinessError("Active must be true or false.");
       }
+      if (!isSystemAdmin(user)
+        && (account.healthCentreId !== user.healthCentreId || !["receptionist", "doctor"].includes(account.role))) {
+        throw new BusinessError("You can only manage staff assigned to your health centre.", 403);
+      }
       await db.collection("users").updateOne({ _id: account._id }, { $set: { active: body.active } });
       if (!body.active) await db.collection("sessions").deleteMany({ userId: account._id });
+      await writeAuditLog(user, body.active ? "staff_enabled" : "staff_disabled", "users", String(account._id));
       return sendJson(response, 200, { ok: true });
     }
     throw new BusinessError("The requested staff route does not exist.", 404);
@@ -1306,7 +2147,7 @@ async function routeApi(request, response, url, user) {
   if (parts[0] === "patients") {
     if (method === "GET" && parts.length === 1) {
       const search = (url.searchParams.get("search") || "").trim();
-      const filter = user.role === "manager"
+      const filter = isSystemAdmin(user)
         ? {}
         : { healthCentreId: user.healthCentreId };
       if (search) filter.name = escapedRegex(search);
@@ -1330,6 +2171,22 @@ async function routeApi(request, response, url, user) {
       if (method === "GET") {
         return sendJson(response, 200, await patientDetails(user, patientId));
       }
+      if (method === "DELETE") {
+        requireManagerAccess(user);
+        const patient = await patientById(user, patientId);
+        await runAtomic(async (session) => {
+          const visits = await db.collection("patient_visits")
+            .find({ patientId }, sessionOptions(session)).toArray();
+          for (const visit of visits) {
+            await archiveAndDelete("patient_visits", visit, user, session);
+          }
+          await archiveAndDelete("patients", patient, user, session);
+          await writeAuditLog(user, "archive", "patients", patientId, {
+            archivedVisits: visits.length,
+          }, session);
+        });
+        return sendJson(response, 200, { ok: true });
+      }
     }
     if (parts.length === 3 && parts[2] === "visits" && method === "POST") {
       const visit = await addPatientVisit(user, parts[1], body);
@@ -1341,7 +2198,7 @@ async function routeApi(request, response, url, user) {
     return sendJson(response, 200, await dashboardData(user));
   }
   if (method === "GET" && parts[0] === "reports" && parts[1] === "nearest") {
-    requireRole(user, ["manager"]);
+    requireManagerAccess(user);
     const medicineId = integer(url.searchParams.get("medicineId"), "Medicine", { minimum: 0 });
     const longitude = coordinate(url.searchParams.get("longitude"), "Longitude", -180, 180);
     const latitude = coordinate(url.searchParams.get("latitude"), "Latitude", -90, 90);
@@ -1351,6 +2208,7 @@ async function routeApi(request, response, url, user) {
           near: { type: "Point", coordinates: [longitude, latitude] },
           distanceField: "distanceMeters",
           spherical: true,
+          ...(!isSystemAdmin(user) ? { query: { _id: user.healthCentreId } } : {}),
         },
       },
       {
@@ -1386,7 +2244,7 @@ async function routeApi(request, response, url, user) {
     return sendJson(response, 200, result);
   }
   if (method === "GET" && parts[0] === "movements") {
-    const filter = user.role === "manager" ? {} : { centreId: user.healthCentreId };
+    const filter = isSystemAdmin(user) ? {} : { centreId: user.healthCentreId };
     const movements = await db.collection("stock_movements")
       .find(filter)
       .sort({ at: -1 })
@@ -1400,33 +2258,54 @@ async function routeApi(request, response, url, user) {
       await addPatientVisit(user, body.patientId, body);
     }
     else if (parts[1] === "receive") {
-      requireRole(user, ["manager"]);
+      requireManagerAccess(user);
+      requireCentreAccess(user, integer(body.centreId, "Health centre", { minimum: 0 }));
       await receiveDelivery(body);
     }
     else if (parts[1] === "transfer") {
-      requireRole(user, ["manager"]);
+      requireManagerAccess(user);
+      requireCentreAccess(user, integer(body.sourceId, "Source health centre", { minimum: 0 }));
       await transferStock(body);
     }
     else if (parts[1] === "rollback-demo") {
-      requireRole(user, ["manager"]);
+      requireManagerAccess(user);
+      requireCentreAccess(user, integer(body.sourceId, "Source health centre", { minimum: 0 }));
       return sendJson(response, 200, await demonstrateRollback(body));
     }
     else throw new BusinessError("Unknown stock operation.");
     return sendJson(response, 200, { ok: true });
   }
   if (method === "POST" && parts[0] === "seed") {
-    requireRole(user, ["manager"]);
+    requireSystemAdmin(user);
     await seedDatabase();
     return sendJson(response, 200, { ok: true });
   }
   if (method === "DELETE" && parts[0] === "reset") {
-    requireRole(user, ["manager"]);
-    const preserve = new Set(["users", "sessions", "auth_tokens", "auth_setup"]);
+    requireSystemAdmin(user);
+    const preserve = new Set([
+      "users",
+      "sessions",
+      "auth_tokens",
+      "auth_setup",
+      "record_archive",
+      "audit_logs",
+      "counters",
+    ]);
     const collections = await db.listCollections({}, { nameOnly: true }).toArray();
     for (const collection of collections) {
-      if (!preserve.has(collection.name)) await db.collection(collection.name).drop();
+      if (preserve.has(collection.name)) continue;
+      const documents = await db.collection(collection.name).find({}).toArray();
+      for (const record of documents) {
+        await db.collection("record_archive").insertOne(
+          archiveMetadata(collection.name, record, user),
+        );
+      }
+      await db.collection(collection.name).drop();
     }
     await setupDatabase();
+    await writeAuditLog(user, "database_reset", "database", undefined, {
+      archivedCollections: collections.filter((collection) => !preserve.has(collection.name)).map((item) => item.name),
+    });
     return sendJson(response, 200, { ok: true });
   }
 
@@ -1434,22 +2313,13 @@ async function routeApi(request, response, url, user) {
   if (collectionName === "stockrecords") {
     const collection = db.collection(collectionName);
     if (method === "GET" && parts.length === 1) {
-      const scope = user.role === "manager" ? null : { centreId: user.healthCentreId };
-      const all = decorateStock(await collection.aggregate(stockPipeline(scope)).toArray());
       const filter = url.searchParams.get("filter") || "all";
       const search = (url.searchParams.get("search") || "").trim();
-      const filtered = all.filter((record) => {
-        const filterMatch = filter === "all" || record.flags.includes(filter.toUpperCase());
-        const searchTerm = search.toLocaleLowerCase();
-        const searchMatch = !searchTerm
-          || record.centre.toLocaleLowerCase().includes(searchTerm)
-          || record.medicine.toLocaleLowerCase().includes(searchTerm);
-        return filterMatch && searchMatch;
-      });
-      return sendJson(response, 200, filtered);
+      return sendJson(response, 200, await listStockRecords(user, filter, search));
     }
     if (method === "POST" && parts.length === 1) {
-      requireRole(user, ["manager"]);
+      requireManagerAccess(user);
+      requireCentreAccess(user, integer(body.centreId, "Health centre", { minimum: 0 }));
       await createStock(body);
       return sendJson(response, 201, { ok: true });
     }
@@ -1457,7 +2327,10 @@ async function routeApi(request, response, url, user) {
       const [centreIdText, medicineIdText] = parts[1].split(":");
       const centreId = integer(centreIdText, "Health centre", { minimum: 0 });
       const medicineId = integer(medicineIdText, "Medicine", { minimum: 0 });
-      if (method !== "GET") requireRole(user, ["manager"]);
+      if (method !== "GET") {
+        requireManagerAccess(user);
+        requireCentreAccess(user, centreId);
+      }
       if (method === "GET") {
         requireCentreAccess(user, centreId);
         const record = await collection.aggregate(stockPipeline({ centreId, medicineId })).next();
@@ -1466,8 +2339,10 @@ async function routeApi(request, response, url, user) {
       }
       if (method === "PATCH") await updateStock(centreId, medicineId, body);
       else if (method === "DELETE") {
-        const result = await collection.deleteOne({ centreId, medicineId });
-        if (!result.deletedCount) throw new BusinessError("Stock record not found.");
+        const record = await collection.findOne({ centreId, medicineId });
+        if (!record) throw new BusinessError("Stock record not found.");
+        await archiveAndDelete("stockrecords", record, user);
+        await writeAuditLog(user, "archive", "stockrecords", String(record._id), { centreId, medicineId });
       } else if (kind === "rollback-demo") {
         title = "Test transaction rollback"; route = "actions/rollback-demo";
         definitions = [
@@ -1483,12 +2358,12 @@ async function routeApi(request, response, url, user) {
   }
 
   if (Object.hasOwn(ID_BASE, collectionName)) {
-    if (collectionName === "suppliers") requireRole(user, ["manager"]);
+    if (collectionName === "suppliers") requireManagerAccess(user);
     const collection = entityCollection(collectionName);
     if (method === "GET" && parts.length === 1) {
       const search = (url.searchParams.get("search") || "").trim();
       const filter = search ? { name: escapedRegex(search) } : {};
-      if (collectionName === "healthcentres" && user.role !== "manager") {
+      if (collectionName === "healthcentres" && !isSystemAdmin(user)) {
         filter._id = user.healthCentreId;
       }
       return sendJson(response, 200, await collection.find(filter).sort({ _id: 1 }).toArray());
@@ -1502,7 +2377,7 @@ async function routeApi(request, response, url, user) {
         return sendJson(response, 200, document);
       }
       if (method === "PATCH") {
-        requireRole(user, ["manager"]);
+        requireSystemAdmin(user);
         const current = await collection.findOne({ _id: id });
         if (!current) throw new BusinessError("Record not found.");
         const builders = {
@@ -1518,16 +2393,17 @@ async function routeApi(request, response, url, user) {
           }
         }
         await collection.updateOne({ _id: id }, { $set: updated });
+        await writeAuditLog(user, "update", collectionName, id);
         return sendJson(response, 200, { ok: true });
       }
       if (method === "DELETE") {
-        requireRole(user, ["manager"]);
-        await deleteEntity(collectionName, id);
+        requireSystemAdmin(user);
+        await deleteEntity(collectionName, id, user);
         return sendJson(response, 200, { ok: true });
       }
     }
     if (method === "POST" && parts.length === 1) {
-      requireRole(user, ["manager"]);
+      requireSystemAdmin(user);
       const builders = {
         healthcentres: buildHealthCentre,
         medicines: buildMedicine,
@@ -1542,6 +2418,7 @@ async function routeApi(request, response, url, user) {
       }
       document._id = await nextId(collectionName);
       await collection.insertOne(document);
+      await writeAuditLog(user, "create", collectionName, document._id);
       return sendJson(response, 201, { ok: true, id: document._id });
     }
   }
@@ -1729,10 +2606,14 @@ const APP_HTML = String.raw`<!doctype html>
       <button class="nav" data-page="medicines">✚ <span class="nav-text"> Medicines</span></button>
       <button class="nav" data-page="suppliers">▤ <span class="nav-text"> Suppliers</span></button>
       <button class="nav" data-page="stockrecords">▦ <span class="nav-text"> Stock & inventory</span></button>
+      <button class="nav hidden" data-page="expired-medicines">⌛ <span class="nav-text"> Expired medicines</span></button>
       <button class="nav" data-page="operations">↔ <span class="nav-text"> Stock operations</span></button>
+      <button class="nav" data-page="requests">⇢ <span class="nav-text"> Requests <span id="request-count" class="badge hidden"></span></span></button>
       <button class="nav" data-page="reports">◷ <span class="nav-text"> Reports & insights</span></button>
       <button class="nav hidden" data-page="patients">♙ <span class="nav-text"> Patients</span></button>
       <button class="nav hidden" data-page="staff">♧ <span class="nav-text"> Staff accounts</span></button>
+      <button class="nav hidden" data-page="archive">▣ <span class="nav-text"> Deleted records</span></button>
+      <button class="nav hidden" data-page="audit">≋ <span class="nav-text"> Audit log</span></button>
       <div class="side-bottom"><small>DATABASE</small><span id="database-name">Connecting…</span></div>
     </aside>
     <main>
@@ -1773,10 +2654,14 @@ const APP_HTML = String.raw`<!doctype html>
         <section class="page" id="page-medicines"></section>
         <section class="page" id="page-suppliers"></section>
         <section class="page" id="page-stockrecords"></section>
+        <section class="page" id="page-expired-medicines"></section>
         <section class="page" id="page-operations"></section>
+        <section class="page" id="page-requests"></section>
         <section class="page" id="page-reports"></section>
         <section class="page" id="page-patients"></section>
         <section class="page" id="page-staff"></section>
+        <section class="page" id="page-archive"></section>
+        <section class="page" id="page-audit"></section>
       </div>
       <footer class="footer"><span id="message">Ready</span><button data-action="refresh" style="padding:5px 8px;box-shadow:none">↻ Refresh data</button></footer>
     </main>
@@ -1785,9 +2670,17 @@ const APP_HTML = String.raw`<!doctype html>
   <div id="toast" class="toast hidden" role="status"></div>
   <script>
     "use strict";
-    const state = { dashboard: null, stockFilter: "all", stockSearch: "", search: {}, page: "dashboard", user: null };
+    const state = { dashboard: null, requests: [], staff: [], archivedRecords: [], auditLogs: [], stockFilter: "all", stockSearch: "", search: {}, page: "dashboard", user: null };
+    const REQUEST_STATUSES = {
+      pending:["approved","rejected","cancelled"],
+      approved:["in_progress","completed","cancelled"],
+      in_progress:["completed","cancelled"],
+      rejected:[],
+      completed:[],
+      cancelled:[]
+    };
     const colors = ["#12b8a6","#4389f5","#8665e8","#f0a23a","#e36a8d","#43a6a0","#7190cc"];
-    const pageNames = {dashboard:"Overview",healthcentres:"Health centres",medicines:"Medicine catalogue",suppliers:"Supplier directory",stockrecords:"Stock & inventory",operations:"Stock operations",reports:"Reports & insights",patients:"Patients",staff:"Staff accounts"};
+    const pageNames = {dashboard:"Overview",healthcentres:"Health centres",medicines:"Medicine catalogue",suppliers:"Supplier directory",stockrecords:"Stock & inventory","expired-medicines":"Expired medicines",operations:"Stock operations",requests:"Requests",reports:"Reports & insights",patients:"Patients",staff:"Staff accounts",archive:"Deleted records",audit:"Audit log"};
     const entityConfig = {
       healthcentres: {label:"Health centres",columns:[["_id","ID"],["name","Name"],["district","District"],["level","Level"]],fields:[
         ["name","Name","text"],["district","District","text"],["level","Level","select",["HC II","HC III","HC IV","Hospital"]],["longitude","Longitude","number"],["latitude","Latitude","number"]]},
@@ -1837,7 +2730,7 @@ const APP_HTML = String.raw`<!doctype html>
         fields = '<div class="field"><label>Full name</label><input name="name" required minlength="2" autocomplete="name"></div>';
       } else if (mode === "forgot") {
         heading = "Reset password";
-        intro = "Enter the account email. Your mail app will open a request for another manager to review. A manager must create the reset link.";
+        intro = "Enter the account email. System administrators receive a reset link by email or, when using this computer without SMTP, can open a mail draft. Other accounts request a manager's help.";
       } else if (mode === "invite" || mode === "reset") {
         heading = mode === "invite" ? "Accept staff invitation" : "Choose a new password";
         intro = mode === "invite"
@@ -1871,7 +2764,8 @@ const APP_HTML = String.raw`<!doctype html>
           } else if (mode === "forgot") {
             const result = await api("auth/forgot-password", {method:"POST",body:JSON.stringify(values)});
             renderAuth("login");
-            offerEmailDraft(result.mailtoUrl, result.message);
+            if (result.mailtoUrl) offerEmailDraft(result.mailtoUrl, result.message);
+            else toast(result.message);
           } else if (mode === "invite") {
             values.token = token;
             const result = await api("auth/accept-invitation", {method:"POST",body:JSON.stringify(values)});
@@ -1882,7 +2776,7 @@ const APP_HTML = String.raw`<!doctype html>
             values.token = token;
             const result = await api("auth/reset-password", {method:"POST",body:JSON.stringify(values)});
             window.history.replaceState(null, "", window.location.pathname);
-            if (result.selfReset) {
+            if (result.selfReset || result.systemAdmin) {
               state.user = null;
               renderAuth("login");
               toast("Password updated. Sign in with your new password.");
@@ -1923,17 +2817,22 @@ const APP_HTML = String.raw`<!doctype html>
       document.getElementById("auth-screen").classList.add("hidden");
       document.getElementById("app-shell").classList.remove("hidden");
       document.getElementById("account-label").textContent = user.name + " · " + user.role;
-      const manager = user.role === "manager";
-      ["healthcentres","medicines","suppliers","operations","reports"].forEach(function (page) {
+      const manager = user.role === "manager" || user.role === "system_admin";
+      const systemAdmin = user.role === "system_admin";
+      ["healthcentres","medicines","suppliers","operations","requests","reports"].forEach(function (page) {
         document.querySelector('[data-page="' + page + '"]').classList.toggle("hidden", !manager);
       });
       document.querySelector('[data-page="staff"]').classList.toggle("hidden", !manager);
+      document.querySelector('[data-page="expired-medicines"]').classList.toggle("hidden", !manager);
+      document.querySelector('[data-page="archive"]').classList.toggle("hidden", !systemAdmin);
+      document.querySelector('[data-page="audit"]').classList.toggle("hidden", !systemAdmin);
       document.querySelector('[data-page="patients"]').classList.remove("hidden");
-      document.querySelector('[data-action="create-medicine"]').classList.toggle("hidden", !manager);
+      document.querySelector('[data-action="create-medicine"]').classList.toggle("hidden", !systemAdmin);
       document.querySelector('[data-action="receive"]').classList.toggle("hidden", !manager);
       document.querySelector('[data-action="dispense"]').classList.add("hidden");
       document.querySelector('[data-action="export-stock"]').classList.toggle("hidden", !manager);
       createOperationsPage();
+      createRequestsPage();
       reportsPage();
       updateClock();
       await refreshData();
@@ -1982,8 +2881,11 @@ const APP_HTML = String.raw`<!doctype html>
     }
     function navigate(page) {
       if (!pageNames[page]) return;
-      if (page !== "dashboard" && page !== "patients" && page !== "stockrecords"
-        && state.user.role !== "manager") return;
+      if ((page === "archive" || page === "audit") && state.user.role !== "system_admin") return;
+      if (["healthcentres","medicines","suppliers","operations","requests","reports","staff"].includes(page)
+        && !["manager","system_admin"].includes(state.user.role)) return;
+      if (page === "expired-medicines"
+        && !["manager","system_admin"].includes(state.user.role)) return;
       state.page = page;
       document.querySelectorAll(".page").forEach(function (element) {
         element.classList.toggle("active", element.id === "page-" + page);
@@ -1994,9 +2896,13 @@ const APP_HTML = String.raw`<!doctype html>
       document.getElementById("page-title").textContent = pageNames[page];
       if (page === "dashboard") refreshData();
       if (page === "stockrecords") loadStock();
+      if (page === "expired-medicines") loadExpiredMedicines();
       if (page in entityConfig && page !== "stockrecords") loadEntity(page);
       if (page === "patients") loadPatients();
       if (page === "staff") loadStaff();
+      if (page === "requests") loadRequests();
+      if (page === "archive") loadArchive();
+      if (page === "audit") loadAuditLog();
     }
     function updateClock() {
       document.getElementById("clock").textContent = new Date().toLocaleString([], {weekday:"long",day:"numeric",month:"long",hour:"2-digit",minute:"2-digit"});
@@ -2023,7 +2929,9 @@ const APP_HTML = String.raw`<!doctype html>
     function entityTable(resource, rows) {
       const config = entityConfig[resource];
       const actions = function (row) {
-        return '<button data-action="view-entity" data-resource="' + resource + '" data-id="' + row._id + '">View</button><button data-action="edit-entity" data-resource="' + resource + '" data-id="' + row._id + '">Edit</button><button class="danger" data-action="delete-entity" data-resource="' + resource + '" data-id="' + row._id + '">Delete</button>';
+        const view = '<button data-action="view-entity" data-resource="' + resource + '" data-id="' + row._id + '">View</button>';
+        if (state.user.role !== "system_admin") return view;
+        return view + '<button data-action="edit-entity" data-resource="' + resource + '" data-id="' + row._id + '">Edit</button><button class="danger" data-action="archive-entity" data-resource="' + resource + '" data-id="' + row._id + '">Delete</button>';
       };
       return tableHtml(config.columns, rows, actions);
     }
@@ -2041,7 +2949,10 @@ const APP_HTML = String.raw`<!doctype html>
           });
         })
         : records;
-      page.innerHTML = '<div class="page-intro"><h2>' + escapeHtml(config.label) + '</h2><p>Search, review, add, update, and remove ' + escapeHtml(config.label.toLowerCase()) + '.</p></div><div class="toolbar"><input data-search="' + resource + '" value="' + search + '" placeholder="Search by name"><span class="spacer"></span><button data-action="export-entity" data-resource="' + resource + '">⇩ Export CSV</button><button class="primary" data-action="create-entity" data-resource="' + resource + '">＋ Add new</button></div><div id="table-' + resource + '">' + entityTable(resource, displayRecords) + "</div>";
+      const createButton = state.user.role === "system_admin"
+        ? '<button class="primary" data-action="create-entity" data-resource="' + resource + '">＋ Add new</button>'
+        : "";
+      page.innerHTML = '<div class="page-intro"><h2>' + escapeHtml(config.label) + '</h2><p>Search and review ' + escapeHtml(config.label.toLowerCase()) + '. Removed records are archived for the system administrator.</p></div><div class="toolbar"><input data-search="' + resource + '" value="' + search + '" placeholder="Search by name"><span class="spacer"></span><button data-action="export-entity" data-resource="' + resource + '">⇩ Export CSV</button>' + createButton + '</div><div id="table-' + resource + '">' + entityTable(resource, displayRecords) + "</div>";
     }
     async function loadEntity(resource) {
       const query = state.search[resource] || "";
@@ -2053,7 +2964,10 @@ const APP_HTML = String.raw`<!doctype html>
       const patients = await api("patients?search=" + query);
       const actions = function (patient) {
         return '<button data-action="view-patient" data-id="' + patient._id + '">Open record</button>' +
-          (state.user.role === "doctor" ? '<button data-action="add-visit" data-id="' + patient._id + '">Doctor report</button>' : "");
+          (state.user.role === "doctor" ? '<button data-action="add-visit" data-id="' + patient._id + '">Doctor report</button>' : "") +
+          (["manager","system_admin"].includes(state.user.role)
+            ? '<button class="danger" data-action="archive-patient" data-id="' + patient._id + '">Delete</button>'
+            : "");
       };
       const rows = patients.map(function (patient) {
         return Object.assign({}, patient, {dateOfBirth:displayDate(patient.dateOfBirth)});
@@ -2061,8 +2975,162 @@ const APP_HTML = String.raw`<!doctype html>
       document.getElementById("page-patients").innerHTML =
         '<div class="page-intro"><h2>Patients</h2><p>Patient records and care history for your health centre.</p></div>' +
         '<div class="toolbar"><input data-patient-search value="' + escapeHtml(state.search.patients || "") + '" placeholder="Search patients by name"><span class="spacer"></span>' +
-        (state.user.role === "manager" ? "" : '<button class="primary" data-action="create-patient">＋ Register patient</button>') +
+        (["manager","system_admin"].includes(state.user.role) ? "" : '<button class="primary" data-action="create-patient">＋ Register patient</button>') +
         '</div>' + tableHtml([["_id","Patient ID"],["name","Patient"],["gender","Gender"],["dateOfBirth","Date of birth"],["phone","Phone"]], rows, actions);
+    }
+    function createRequestsPage() {
+      document.getElementById("page-requests").innerHTML =
+        '<div class="page-intro"><h2>Requests</h2><p>Supplier orders use an email draft. Centre transfers are sent to the destination manager’s MedTrack inbox, where both centres can track progress.</p></div>' +
+        '<div class="toolbar"><button class="primary" data-action="create-request" data-request-type="supplier">＋ Supplier order</button>' +
+        '<button data-action="create-request" data-request-type="transfer">↔ Centre transfer</button></div>' +
+        '<div class="panel"><h3>Centre transfer inbox & progress</h3><div class="sub">Incoming requests for your centre and the status of requests you have sent.</div><div id="transfer-requests-table"><div class="empty">Loading requests…</div></div></div>' +
+        '<div class="panel" style="margin-top:14px"><h3>Supplier orders</h3><div id="supplier-requests-table"><div class="empty">Loading requests…</div></div></div>' +
+        '<div class="notice">Only supplier orders open an email draft. Transfer requests are delivered to the assigned destination manager inside MedTrack. Status changes do not adjust inventory.</div>';
+    }
+    async function loadRequests() {
+      if (!state.dashboard) await referenceOptions();
+      const session = await api("auth/me");
+      state.user = session.user;
+      document.getElementById("account-label").textContent = state.user.name + " · " + state.user.role;
+      state.requests = await api("requests");
+      const centres = new Map(state.dashboard.centres.map(function (row) { return [row._id, row.name]; }));
+      const suppliers = new Map(state.dashboard.suppliers.map(function (row) { return [row._id, row.name]; }));
+      const medicines = new Map(state.dashboard.medicines.map(function (row) { return [row._id, row.name]; }));
+      const pendingIncoming = state.requests.filter(function (request) {
+        return request.requestType === "transfer"
+          && request.status === "pending"
+          && (state.user.healthCentreId == null || request.destinationCentreId === state.user.healthCentreId);
+      }).length;
+      const requestCount = document.getElementById("request-count");
+      requestCount.textContent = pendingIncoming ? String(pendingIncoming) : "";
+      requestCount.classList.toggle("hidden", pendingIncoming === 0);
+      const rows = state.requests.map(function (request) {
+        const location = request.requestType === "supplier"
+          ? (centres.get(request.centreId) || "Unknown centre")
+          : (centres.get(request.sourceCentreId) || "Unknown centre") + " → " + (centres.get(request.destinationCentreId) || "Unknown centre");
+        const direction = request.requestType === "supplier"
+          ? "Supplier order"
+          : state.user.healthCentreId == null
+            ? "Network"
+            : request.destinationCentreId === state.user.healthCentreId
+              ? "Incoming"
+              : "Outgoing";
+        return {
+          _id:request._id,
+          type:request.requestType === "supplier" ? "Supplier order" : "Centre transfer",
+          direction:direction,
+          recipient:request.requestType === "supplier"
+            ? suppliers.get(request.supplierId) || request.recipientName
+            : request.recipientName,
+          location:location,
+          medicine:medicines.get(request.medicineId) || "Unknown medicine",
+          quantity:request.quantity,
+          status:request.status.replace("_", " "),
+          updated:new Date(request.updatedAt).toLocaleString()
+        };
+      });
+      const actions = function (row) {
+        const request = state.requests.find(function (item) { return item._id === row._id; });
+        const availableStatuses = request && requestStatusesForUser(request);
+        const canUpdate = availableStatuses && availableStatuses.length;
+        return '<button data-action="view-request" data-id="' + escapeHtml(row._id) + '">Progress</button>' +
+          (canUpdate ? '<button data-action="update-request" data-id="' + escapeHtml(row._id) + '">Update status</button>' : "");
+      };
+      const columns = [["_id","Request ID"],["direction","Inbox / outbox"],["recipient","Other party"],["location","Centre(s)"],["medicine","Medicine"],["quantity","Quantity"],["status","Status"],["updated","Last updated"]];
+      document.getElementById("transfer-requests-table").innerHTML = tableHtml(
+        columns,
+        rows.filter(function (row) { return row.type === "Centre transfer"; }),
+        actions,
+      );
+      document.getElementById("supplier-requests-table").innerHTML = tableHtml(
+        columns,
+        rows.filter(function (row) { return row.type === "Supplier order"; }),
+        actions,
+      );
+    }
+    async function requestForm(requestType) {
+      const data = await referenceOptions();
+      if (!data.centres.length || !data.medicines.length
+        || (requestType === "supplier" && !data.suppliers.length)) {
+        throw new Error("Add the required medicines, centres, and suppliers before creating a request.");
+      }
+      const definitions = requestType === "supplier"
+        ? [
+          {key:"supplierId",label:"Supplier",type:"select",options:data.suppliers.map(function (row) { return {value:row._id,label:row.name}; })},
+          {key:"centreId",label:"Deliver to health centre",type:"select",options:data.centres.map(function (row) { return {value:row._id,label:row.name}; })},
+          {key:"medicineId",label:"Medicine",type:"select",options:data.medicines.map(function (row) { return {value:row._id,label:row.name}; })},
+          {key:"quantity",label:"Quantity",type:"number"},
+          {key:"recipientEmail",label:"Supplier email",type:"email"}
+        ]
+        : [
+          {key:"sourceCentreId",label:"Requesting health centre",type:"select",options:data.centres
+            .filter(function (row) { return state.user.healthCentreId == null || row._id === state.user.healthCentreId; })
+            .map(function (row) { return {value:row._id,label:row.name}; })},
+          {key:"destinationCentreId",label:"Other health centre",type:"select",options:data.centres.map(function (row) { return {value:row._id,label:row.name}; })},
+          {key:"medicineId",label:"Medicine",type:"select",options:data.medicines.map(function (row) { return {value:row._id,label:row.name}; })},
+          {key:"quantity",label:"Quantity",type:"number"}
+        ];
+      openForm(requestType === "supplier" ? "Request supplier order" : "Request centre transfer", definitions, null, async function (values) {
+        values.requestType = requestType;
+        const result = await api("requests", {method:"POST",body:JSON.stringify(values)});
+        await loadRequests();
+        if (result.mailtoUrl) offerEmailDraft(result.mailtoUrl, result.message);
+        else toast(result.message);
+      });
+    }
+    function requestStatusesForUser(request) {
+      const available = REQUEST_STATUSES[request.status] || [];
+      if (state.user.healthCentreId == null) return available;
+      if (request.requestType === "transfer") {
+        const isDestination = request.destinationCentreId === state.user.healthCentreId;
+        const isSource = request.sourceCentreId === state.user.healthCentreId
+          || request.createdById === state.user.id;
+        return available.filter(function (status) {
+          return isDestination
+            ? ["approved","rejected","in_progress"].includes(status)
+            : isSource && ["completed","cancelled"].includes(status);
+        });
+      }
+      return request.centreId === state.user.healthCentreId
+        || request.createdById === state.user.id
+        ? available
+        : [];
+    }
+    async function updateRequestForm(id) {
+      const request = state.requests.find(function (item) { return item._id === id; });
+      if (!request) throw new Error("Request not found; refresh and try again.");
+      const nextStatuses = requestStatusesForUser(request);
+      if (!nextStatuses.length) throw new Error("This request is already closed.");
+      openForm("Update request progress", [
+        {key:"status",label:"New status",type:"select",options:nextStatuses.map(function (status) {
+          return {value:status,label:status.replace("_", " ")};
+        })},
+        {key:"note",label:"Progress note (optional)",type:"text",required:false}
+      ], null, async function (values) {
+        await api("requests/" + encodeURIComponent(id), {method:"PATCH",body:JSON.stringify(values)});
+        await loadRequests();
+        toast("Request progress updated.");
+      });
+    }
+    function viewRequestProgress(id) {
+      const request = state.requests.find(function (item) { return item._id === id; });
+      if (!request) throw new Error("Request not found; refresh and try again.");
+      const form = document.getElementById("dialog-form");
+      const status = function (value) { return escapeHtml(value.replace("_", " ")); };
+      document.getElementById("dialog-title").textContent =
+        (request.requestType === "supplier" ? "Supplier order" : "Centre transfer") + " · Progress";
+      document.getElementById("dialog-fields").innerHTML =
+        '<div class="detail-item"><strong>Current status:</strong> ' + status(request.status) + '</div>' +
+        '<h3>Progress history</h3>' +
+        request.history.map(function (entry) {
+          return '<div class="alert-line"><strong>' + status(entry.status) + '</strong><span>by ' +
+            escapeHtml(entry.byName) + '</span><span class="spacer"></span><span>' +
+            escapeHtml(new Date(entry.at).toLocaleString()) + '</span></div>' +
+            (entry.note ? '<div class="sub" style="padding:0 0 8px 10px">' + escapeHtml(entry.note) + '</div>' : "");
+        }).join("");
+      form.onsubmit = null;
+      form.querySelector('[type="submit"]').classList.add("hidden");
+      document.getElementById("dialog").showModal();
     }
     async function viewPatient(patientId, tab) {
       state.patient = await api("patients/" + patientId);
@@ -2152,43 +3220,109 @@ const APP_HTML = String.raw`<!doctype html>
     }
     async function loadStaff() {
       const staff = await api("staff");
+      state.staff = staff;
+      const systemAdmin = state.user.role === "system_admin";
       const rows = staff.map(function (account) {
+        const isCurrentUser = account.id === state.user.id;
+        const isSystemAdminAccount = account.role === "system_admin";
+        const canManageAccount = !isCurrentUser && !isSystemAdminAccount
+          && (systemAdmin || (account.healthCentreId === state.user.healthCentreId
+            && ["receptionist","doctor"].includes(account.role)));
         return Object.assign({}, account, {
           status:account.active ? "Active" : "Disabled",
-          actions:(account.id !== state.user.id
+          actions:(canManageAccount
             ? '<button data-action="reset-staff-password" data-id="' + escapeHtml(account.id) + '">Reset password</button>'
             : "") + (account.id !== state.user.id
+              && !isSystemAdminAccount
+              && (systemAdmin || (account.healthCentreId === state.user.healthCentreId
+                && ["receptionist","doctor"].includes(account.role)))
               ? '<button data-action="toggle-staff" data-id="' + escapeHtml(account.id) + '" data-active="' + (!account.active) + '">' +
                 (account.active ? "Disable" : "Enable") + "</button>"
-              : ""),
+              : "") + (account.id !== state.user.id && account.role === "manager"
+                && systemAdmin
+                ? '<button data-action="assign-staff-centre" data-id="' + escapeHtml(account.id) + '">Assign centre</button>'
+                : ""),
         });
       });
       document.getElementById("page-staff").innerHTML =
-        '<div class="page-intro"><h2>Staff accounts</h2><p>Invite staff by email, assign their role and health centre, or disable access.</p></div>' +
+        '<div class="page-intro"><h2>' + (systemAdmin ? "Health-centre managers and staff" : "Your health-centre staff") +
+        '</h2><p>' + (systemAdmin
+          ? "Invite managers for health centres, administer staff access, and reset staff passwords."
+          : "Invite receptionists and doctors for your assigned centre and manage their access.") + '</p></div>' +
         '<div class="toolbar"><span class="spacer"></span><button class="primary" data-action="invite-staff">＋ Invite staff</button></div>' +
         tableHtml([["name","Name"],["email","Email"],["role","Role"],["healthCentreId","Health centre ID"],["status","Status"]], rows, function (row) { return row.actions; });
     }
+    async function loadArchive() {
+      state.archivedRecords = await api("archive");
+      const rows = state.archivedRecords.map(function (entry) {
+        const record = entry.record || {};
+        const summary = record.name || record.patientName || record.medicine
+          || record.doctorName || record.email || ("Record " + entry.recordId);
+        return {
+          archiveId:entry._id,
+          resource:entry.resource,
+          recordId:entry.recordId,
+          summary:summary,
+          deletedAt:displayDate(entry.deletedAt),
+          deletedByName:entry.deletedByName,
+          actions:'<button data-action="restore-archive" data-id="' + escapeHtml(entry._id) + '">Restore</button>',
+        };
+      });
+      document.getElementById("page-archive").innerHTML =
+        '<div class="page-intro"><h2>Deleted records</h2><p>Archived records are retained indefinitely. Only the system administrator can view or restore them.</p></div>' +
+        '<div style="margin-top:14px">' + tableHtml([["resource","Record type"],["recordId","Record ID"],["summary","Summary"],["deletedAt","Archived"],["deletedByName","Archived by"]], rows, function (row) { return row.actions; }) + '</div>';
+    }
+    async function loadAuditLog() {
+      state.auditLogs = await api("audit");
+      const rows = state.auditLogs.map(function (entry) {
+        return {
+          at:displayDate(entry.at),
+          actorName:entry.actorName,
+          action:entry.action,
+          resource:entry.resource,
+          recordId:entry.recordId == null ? "" : entry.recordId,
+          details:JSON.stringify(entry.details || {}),
+        };
+      });
+      document.getElementById("page-audit").innerHTML =
+        '<div class="page-intro"><h2>Audit log</h2><p>Recent account, archive, and administrative actions, newest first.</p></div>' +
+        tableHtml([["at","When"],["actorName","Staff account"],["action","Action"],["resource","Area"],["recordId","Record"],["details","Details"]], rows);
+    }
     async function inviteStaff() {
       const data = await referenceOptions();
-      openForm("Invite staff account", [
+      const systemAdmin = state.user.role === "system_admin";
+      const fields = [
         {key:"name",label:"Full name",type:"text"},
         {key:"email",label:"Email",type:"email"},
-        {key:"role",label:"Role",type:"select",options:["receptionist","doctor","manager"]},
-        {key:"healthCentreId",label:"Health centre (required for doctors and receptionists)",type:"select",required:false,options:data.centres.map(function (centre) {
+        {key:"role",label:"Role",type:"select",options:systemAdmin ? ["manager"] : ["receptionist","doctor"]},
+      ];
+      if (systemAdmin) fields.push({key:"healthCentreId",label:"Assigned health centre",type:"select",options:data.centres.map(function (centre) {
           return {value:centre._id,label:centre.name};
-        })},
-      ], null, async function (values) {
+        })});
+      openForm(systemAdmin ? "Invite a health-centre manager" : "Invite health-centre staff", fields, null, async function (values) {
         const result = await api("auth/invitations", {method:"POST",body:JSON.stringify(values)});
         offerEmailDraft(result.mailtoUrl, result.message);
         await loadStaff();
       });
-      const roleControl = document.querySelector("#dialog-form [name=role]");
+    }
+    async function assignStaffCentre(id) {
+      const account = state.staff.find(function (item) { return item.id === id; });
+      if (!account || account.role !== "manager") throw new Error("Manager account not found.");
+      const data = await referenceOptions();
+      openForm("Assign manager to a health centre", [
+        {key:"healthCentreId",label:"Assigned health centre",type:"select",options:data.centres.map(function (centre) {
+          return {value:centre._id,label:centre.name};
+        })}
+      ], account, async function (values) {
+        await api("staff/" + encodeURIComponent(id), {
+          method:"PATCH",
+          body:JSON.stringify({healthCentreId:Number(values.healthCentreId)})
+        });
+        await loadStaff();
+        toast("Manager centre assignment updated.");
+      });
       const centreControl = document.querySelector("#dialog-form [name=healthCentreId]");
-      const updateCentreRequirement = function () {
-        centreControl.required = roleControl.value !== "manager";
-      };
-      roleControl.addEventListener("change", updateCentreRequirement);
-      updateCentreRequirement();
+      centreControl.required = true;
     }
     function changeEmail() {
       openForm("Change account email", [
@@ -2202,6 +3336,19 @@ const APP_HTML = String.raw`<!doctype html>
     function stockColumns() {
       return entityConfig.stockrecords.columns;
     }
+    async function loadExpiredMedicines() {
+      const records = await api("expired-stock");
+      const rows = records.map(function (record) {
+        return Object.assign({}, record, {
+          expiry:displayDate(record.expiry),
+          quarantinedAt:displayDate(record.quarantinedAt),
+          status:"Archived after valid restock",
+        });
+      });
+      document.getElementById("page-expired-medicines").innerHTML =
+        '<div class="page-intro"><h2>Expired medicines</h2><p>Expired lots quarantined when valid replacement stock was received. These medicines are retained for review and cannot be dispensed.</p></div>' +
+        tableHtml([["centre","Health centre"],["medicine","Medicine"],["quantity","Expired quantity"],["expiry","Expiry date"],["quarantinedAt","Archived on"],["status","Status"]], rows);
+    }
     async function loadStock() {
       const query = new URLSearchParams({filter:state.stockFilter,search:state.stockSearch});
       const rows = await api("stockrecords?" + query.toString());
@@ -2210,12 +3357,13 @@ const APP_HTML = String.raw`<!doctype html>
       const table = tableHtml(stockColumns(), rows.map(function (row) {
         return Object.assign({}, row, {expiry:displayDate(row.expiry)});
       }), function (row) {
+        if (row.quarantined) return '<span class="badge low">Quarantined expired lot</span>';
         const view = '<button data-action="view-stock" data-centre-id="' + row.centreId + '" data-medicine-id="' + row.medicineId + '">View</button>';
         return state.user.role === "manager"
-          ? view + '<button data-action="edit-stock" data-centre-id="' + row.centreId + '" data-medicine-id="' + row.medicineId + '">Adjust</button><button class="danger" data-action="delete-stock" data-centre-id="' + row.centreId + '" data-medicine-id="' + row.medicineId + '">Delete</button>'
+          ? view + '<button data-action="edit-stock" data-centre-id="' + row.centreId + '" data-medicine-id="' + row.medicineId + '">Adjust</button><button class="danger" data-action="archive-stock" data-centre-id="' + row.centreId + '" data-medicine-id="' + row.medicineId + '">Delete</button>'
           : view;
       });
-      page.innerHTML = '<div class="page-intro"><h2>Stock & inventory</h2><p>Search by medicine or centre and filter low, expiring, or expired stock. Clinical staff can view stock but cannot adjust it.</p></div><div class="toolbar"><input data-stock-search value="' + escapeHtml(state.stockSearch) + '" placeholder="Search medicine / centre">' + filter + '<span class="spacer"></span>' + (state.user.role === "manager" ? '<button data-action="export-stock">⇩ Export CSV</button><button class="primary" data-action="create-stock">＋ Add stock</button>' : "") + '</div>' + table;
+      page.innerHTML = '<div class="page-intro"><h2>Stock & inventory</h2><p>Search by medicine or centre and filter low, expiring, or expired stock. Expired lots are retained separately and cannot be issued or transferred. Clinical staff can view stock but cannot adjust it.</p></div><div class="toolbar"><input data-stock-search value="' + escapeHtml(state.stockSearch) + '" placeholder="Search medicine / centre">' + filter + '<span class="spacer"></span>' + (state.user.role === "manager" ? '<button data-action="export-stock">⇩ Export CSV</button><button class="primary" data-action="create-stock">＋ Add stock</button>' : "") + '</div>' + table;
       page.querySelector("[data-stock-filter]").value = state.stockFilter;
     }
     function renderMetrics(totals) {
@@ -2278,6 +3426,7 @@ const APP_HTML = String.raw`<!doctype html>
       document.getElementById("connection").textContent = "● Database connected";
       if (state.page === "stockrecords") await loadStock();
       if (state.page in entityConfig && state.page !== "stockrecords") await loadEntity(state.page);
+      if (state.user.role === "manager") await loadRequests();
       toast("Dashboard, stock, alerts, and graph refreshed.");
     }
     function fieldsFor(resource, existing) {
@@ -2320,8 +3469,8 @@ const APP_HTML = String.raw`<!doctype html>
             ? String(value).slice(0, 10)
             : value;
           control = field.type === "textarea"
-            ? '<textarea name="' + field.key + '" required rows="4" style="width:100%;border:1px solid #dfe6ef;border-radius:8px;padding:10px;font:inherit"></textarea>'
-            : '<input name="' + field.key + '" type="' + inputType + '"' + (numeric ? ' step="any"' : "") + (field.type === "password" ? ' minlength="12" maxlength="1024"' : "") + ' value="' + escapeHtml(inputValue) + '" required>';
+            ? '<textarea name="' + field.key + '"' + (field.required === false ? "" : " required") + ' rows="4" style="width:100%;border:1px solid #dfe6ef;border-radius:8px;padding:10px;font:inherit"></textarea>'
+            : '<input name="' + field.key + '" type="' + inputType + '"' + (numeric ? ' step="any"' : "") + (field.type === "password" ? ' minlength="12" maxlength="1024"' : "") + ' value="' + escapeHtml(inputValue) + '"' + (field.required === false ? "" : " required") + ">";
         }
         return '<div class="field"><label>' + escapeHtml(field.label) + "</label>" + control + "</div>";
       }).join("");
@@ -2371,9 +3520,9 @@ const APP_HTML = String.raw`<!doctype html>
       });
     }
     async function deleteEntity(resource, id) {
-      if (!window.confirm("Delete this record and its related stock references?")) return;
+      if (!window.confirm("Archive this record? The system administrator can review and restore it later.")) return;
       await api(resource + "/" + id, {method:"DELETE"});
-      toast("Record deleted.");
+      toast("Record archived.");
       await refreshData();
     }
     function dateInputDefault() {
@@ -2460,9 +3609,11 @@ const APP_HTML = String.raw`<!doctype html>
         ["Expiry forecast","Filter stock expiring within a chosen number of days.","#f0a23a","expiring"],
         ["Nearby availability","Find centres with stock near a geographic location.","#12b8a6","nearest"]
       ];
-      document.getElementById("page-reports").innerHTML = '<div class="page-intro"><h2>Reports & insights</h2><p>Review stock risk and export operational data.</p></div><div class="reports-grid">' + reports.map(function (item) {
+      document.getElementById("page-reports").innerHTML = '<div class="page-intro"><h2>Reports & insights</h2><p>Review stock risk and export operational data for ' + (state.user.role === "system_admin" ? "all health centres" : "your assigned centre") + '.</p></div><div class="reports-grid">' + reports.map(function (item) {
         return '<div class="panel report-card"><div class="report-stripe" style="background:' + item[2] + '"></div><div class="copy"><h3>' + item[0] + '</h3><p>' + item[1] + '</p></div><button data-action="' + item[3] + '">Run →</button></div>';
-      }).join("") + '</div><div class="toolbar" style="margin-top:15px"><button data-action="seed">Load sample data</button><button class="danger" data-action="reset">Reset database</button></div><div id="report-output"></div>';
+      }).join("") + '</div>' + (state.user.role === "system_admin"
+        ? '<div class="toolbar" style="margin-top:15px"><button data-action="seed">Load sample data</button><button class="danger" data-action="reset">Reset database (archive first)</button></div>'
+        : "") + '<div id="report-output"></div>';
     }
     function renderReport(title, columns, rows) {
       const target = document.getElementById("report-output");
@@ -2484,7 +3635,7 @@ const APP_HTML = String.raw`<!doctype html>
         return;
       }
       if (kind === "expiring") {
-        const days = window.prompt("Show medicines expiring within how many days?", "90");
+        const days = window.prompt("Show medicines expiring within how many days?", "40");
         if (days === null) return;
         const parsed = Number(days);
         if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error("Enter a positive whole number of days.");
@@ -2553,10 +3704,14 @@ const APP_HTML = String.raw`<!doctype html>
           renderAuth("login");
         }
         else if (action === "change-email") changeEmail();
+        else if (action === "create-request") await requestForm(button.dataset.requestType);
+        else if (action === "view-request") viewRequestProgress(id);
+        else if (action === "update-request") await updateRequestForm(id);
         else if (action === "create-patient") await createPatient();
         else if (action === "view-patient") await viewPatient(id);
         else if (action === "add-visit") await addDoctorVisit(id);
         else if (action === "invite-staff") await inviteStaff();
+        else if (action === "assign-staff-centre") await assignStaffCentre(id);
         else if (action === "toggle-staff") {
           await api("staff/" + id,{method:"PATCH",body:JSON.stringify({active:button.dataset.active === "true"})});
           await loadStaff();
@@ -2572,7 +3727,7 @@ const APP_HTML = String.raw`<!doctype html>
           showDetails(entityConfig[resource].label.replace(/s$/, ""),record);
         }
         else if (action === "edit-entity") await editEntity(resource,id);
-        else if (action === "delete-entity") await deleteEntity(resource,id);
+        else if (action === "archive-entity") await deleteEntity(resource,id);
         else if (action === "create-stock") await stockForm(null);
         else if (action === "view-stock") {
           const centreId = Number(button.dataset.centreId);
@@ -2585,12 +3740,16 @@ const APP_HTML = String.raw`<!doctype html>
           const row = state.dashboard.stock.find(function (item) { return item.centreId === Number(button.dataset.centreId) && item.medicineId === Number(button.dataset.medicineId); });
           if (!row) throw new Error("Stock record not found; refresh and try again.");
           await stockForm(row);
-        } else if (action === "delete-stock") {
+        } else if (action === "archive-stock") {
           if (window.confirm("Delete this stock record?")) {
             await api("stockrecords/" + button.dataset.centreId + ":" + button.dataset.medicineId,{method:"DELETE",body:"{}"});
             await refreshData();
             toast("Stock record deleted.");
           }
+        } else if (action === "restore-archive") {
+          await api("archive/" + encodeURIComponent(id) + "/restore", {method:"POST",body:"{}"});
+          await loadArchive();
+          await refreshData();
         }         else if (["dispense","receive","transfer","rollback-demo"].includes(action)) await operationForm(action);
         else if (action === "movements") await showMovements();
         else if (action === "all-stock" || action === "low-stock" || action === "expiring" || action === "nearest") await runReport(action);
@@ -2635,6 +3794,9 @@ const APP_HTML = String.raw`<!doctype html>
     const DB_LABEL = ${JSON.stringify(DB_NAME)};
     updateClock();
     window.setInterval(updateClock,30000);
+    window.setInterval(function () {
+      if (state.user && state.user.role === "manager") withError(loadRequests);
+    }, 30000);
     initializeApp().catch(function (error) {
       document.getElementById("connection").textContent = "● Database error";
       document.getElementById("connection").style.background = "#fff0ef";
@@ -2655,11 +3817,23 @@ module.exports = {
   buildHealthCentre,
   buildMedicine,
   buildPatient,
+  buildRequest,
   buildSupplier,
+  canUpdateRequestStatus,
+  createSmtpMailer,
   decorateStock,
   getListenHost,
   getPublicBaseUrl,
+  getSmtpConfiguration,
+  listQuarantinedStock,
+  listStockRecords,
+  migrateInitialSystemAdministrator,
+  passwordResetRequestDraft,
+  putStock,
+  requestsVisibleTo,
+  restoreArchivedRecord,
   sampleData,
+  sendSystemAdminPasswordReset,
   setupDatabase,
   start,
   stockPipeline,
